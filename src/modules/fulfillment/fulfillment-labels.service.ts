@@ -3,6 +3,7 @@ import axios from 'axios'
 import { randomUUID } from 'node:crypto'
 import { supabaseAdmin } from '../../common/supabase'
 import { MercadolivreService } from '../mercadolivre/mercadolivre.service'
+import { danfeDaNotaMl, etiquetaComDanfe } from './ml-label-danfe'
 
 export const FULFILLMENT_BUCKET = 'fulfillment-photos'
 
@@ -91,7 +92,7 @@ export class FulfillmentLabelsService {
       if (s) sellerId = Number(s)
     }
 
-    const { token } = await this.mercadolivre.getTokenForOrg(orgId, sellerId)
+    const { token, sellerId: contaMl } = await this.mercadolivre.getTokenForOrg(orgId, sellerId)
 
     // 1. pega o shipment do pedido
     const orderRes = await axios.get(`https://api.mercadolibre.com/orders/${externalId}`, {
@@ -130,7 +131,7 @@ export class FulfillmentLabelsService {
       const status = (e as { response?: { status?: number } })?.response?.status
       throw new BadRequestException(`Etiqueta ML indisponível${substatus ? ` (status do envio: ${substatus})` : ''}${status ? ` [HTTP ${status}]` : ''}. Confirme que o envio está pronto para impressão.`)
     }
-    const buffer = Buffer.from(labelRes.data)
+    const buffer = await this.juntarDanfe(token, contaMl, shipmentId, Buffer.from(labelRes.data))
     const storagePath = `${orgId}/labels/${randomUUID()}.pdf`
     const { error } = await supabaseAdmin.storage
       .from(FULFILLMENT_BUCKET)
@@ -138,6 +139,30 @@ export class FulfillmentLabelsService {
     if (error) throw new BadRequestException(`Falha ao salvar etiqueta: ${error.message}`)
 
     return { format: 'PDF', storagePath, trackingCode, marketplace: 'mercadolivre', logisticType: logisticType ?? undefined }
+  }
+
+  /** Etiqueta ÚNICA: o PDF do ML vem com 2 páginas (etiqueta + DANFE
+   *  simplificado) e gastava 2 etiquetas. Busca a nota do envio na API do ML
+   *  e devolve 1 página 100x150 com o DANFE no rodapé (ver ml-label-danfe.ts).
+   *  Sem nota emitida pelo ML (ou qualquer falha) → devolve o PDF original:
+   *  a montagem NUNCA impede a expedição. */
+  private async juntarDanfe(token: string, sellerId: number, shipmentId: string | number, pdfMl: Buffer): Promise<Buffer> {
+    try {
+      const { data: nf } = await axios.get(
+        `https://api.mercadolibre.com/users/${sellerId}/invoices/shipments/${shipmentId}`,
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 15_000 },
+      )
+      const danfe = danfeDaNotaMl(nf)
+      if (!danfe) {
+        this.logger.warn(`[labels] envio ${shipmentId}: nota não autorizada/sem chave — etiqueta ML original`)
+        return pdfMl
+      }
+      return await etiquetaComDanfe(pdfMl, danfe)
+    } catch (e) {
+      const status = (e as { response?: { status?: number } })?.response?.status
+      this.logger.warn(`[labels] envio ${shipmentId}: DANFE não juntado (${status ? `HTTP ${status}` : (e as Error).message}) — etiqueta ML original`)
+      return pdfMl
+    }
   }
 
   // ── Fallback ZPL (loja própria / b2b / erro ML) ─────────────────────────
