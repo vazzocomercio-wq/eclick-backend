@@ -1,12 +1,12 @@
 import { Injectable, Logger, BadRequestException, NotFoundException, ForbiddenException } from '@nestjs/common'
 import { supabaseAdmin } from '../../common/supabase'
 import { FulfillmentAiService } from './fulfillment-ai.service'
-import { FulfillmentLabelsService, FULFILLMENT_BUCKET, type MlShipmentStatus } from './fulfillment-labels.service'
+import { FulfillmentLabelsService, FULFILLMENT_BUCKET, divergenciasNota, mensagemDivergencia, type MlShipmentStatus, type LabelResult } from './fulfillment-labels.service'
 import { FulfillmentAccountsService, type PlatformTiming } from './fulfillment-accounts.service'
 import { FulfillmentLocationsService } from './fulfillment-locations.service'
 import { computePickProfile } from './fulfillment-carts.service'
 import {
-  DEFAULT_FULFILLMENT_SETTINGS,
+  DEFAULT_FULFILLMENT_SETTINGS, fluxoFiscal,
   type ActionType, type FulfillmentSettings, type SeedItem, type SourceType,
   type DamageSeverity, type DamageResolution, type OperatorRole, type BoardCard,
 } from './fulfillment.types'
@@ -56,6 +56,11 @@ export class FulfillmentService {
       default_warehouse_id:         patch.default_warehouse_id,
       enforce_roles:                patch.enforce_roles,
       default_sla_hours:            patch.default_sla_hours,
+      // chaves extras (test_mode, nf_antes_da_etiqueta, emissor_nf_ml…) — MESCLA
+      // com o que já existe: a tela manda só o que mudou
+      settings: patch.settings && typeof patch.settings === 'object'
+        ? { ...((await this.getSettings(orgId)).settings ?? {}), ...patch.settings }
+        : undefined,
       updated_at:                   new Date().toISOString(),
     }
     Object.keys(row).forEach((k) => (row as Record<string, unknown>)[k] === undefined && delete (row as Record<string, unknown>)[k])
@@ -741,8 +746,7 @@ export class FulfillmentService {
   async printLabel(orgId: string, userId: string, fulfillmentOrderId: string) {
     // Modo teste (settings.test_mode): etiqueta de ML sai simulada, sem chamar a API
     // do ML — garante que nada é enviado à plataforma durante a fase de validação.
-    const st = await this.getSettings(orgId)
-    const testMode = !!(st.settings as { test_mode?: boolean } | null)?.test_mode
+    const { testMode } = fluxoFiscal(await this.getSettings(orgId))
     const { storagePath: _sp, ...resposta } = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem: 'conferencia' })
     return resposta
   }
@@ -865,7 +869,20 @@ export class FulfillmentService {
   private async registrarEtiqueta(orgId: string, userId: string, fulfillmentOrderId: string, opts: { testMode: boolean; origem: 'conferencia' | 'etiquetas' }) {
     const fo = await this.getFo(orgId, fulfillmentOrderId)
     const items = await this.itemsByFoOne(orgId, fulfillmentOrderId)
-    const result = await this.labels.generate(orgId, fo, items, { testMode: opts.testMode })
+    // TRAVA FISCAL (settings.nf_antes_da_etiqueta): NF-e autorizada antes da etiqueta
+    // e, na conferência, itens da nota = itens separados. Modo teste não trava.
+    const fluxo = fluxoFiscal(await this.getSettings(orgId))
+    const exigirNota = fluxo.nfAntesDaEtiqueta && !opts.testMode
+    const separado = exigirNota && opts.origem === 'conferencia' ? await this.separadoPorSku(orgId, fulfillmentOrderId) : undefined
+    const ehMl = fo.source_type === 'marketplace' && (fo.channel ?? '') === 'mercadolivre'
+    // Shopee/TikTok: a nota é do emissor do e-Click (fulfillment_invoices, Fiscal → Fila).
+    // Loja própria/B2B ainda não têm emissão no e-Click (a fila fiscal só lê `orders`
+    // de marketplace) — travar aqui impediria o despacho, então não trava.
+    if (exigirNota && !ehMl && fo.source_type === 'marketplace') await this.exigirNotaPropria(orgId, fulfillmentOrderId, separado)
+    const result: LabelResult = await this.labels.generate(orgId, fo, items, { testMode: opts.testMode, exigirNota: exigirNota && ehMl, separado: ehMl ? separado : undefined })
+    // nota do emissor do ML fica no histórico da etiqueta — NÃO vai pra
+    // fulfillment_invoices (lá ela ganharia botão de cancelar pela SEFAZ do e-Click)
+    const notaLog = result.nota ? { chave: result.nota.chave, numero: result.nota.numero, serie: result.nota.serie, emissor: 'mercadolivre', conferencia: separado ? 'match' : 'not_checked' } : undefined
 
     // Mercado Envios Full: sem etiqueta do vendedor (ML gerencia). Não cria
     // registro de etiqueta nem marca como expedido — não há ação de despacho.
@@ -884,7 +901,7 @@ export class FulfillmentService {
     // marca pedido como shipped + pack shipped
     await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId)
     await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId)
-    await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem } })
+    await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem, nota: notaLog } })
 
     const signedUrl = await this.labels.signedUrl(result.storagePath, 600)
     return { ok: true, managed: false, id: (data as { id: string } | null)?.id, format: result.format, trackingCode: result.trackingCode, labelUrl: signedUrl, message: null as string | null, storagePath: result.storagePath }
@@ -1194,6 +1211,38 @@ export class FulfillmentService {
 
   private async itemsByFoOne(orgId: string, foId: string): Promise<Array<{ sku: string; title: string | null; qty: number }>> {
     return (await this.itemsByFo(orgId, [foId])).get(foId) ?? []
+  }
+
+  /** Quantidade SEPARADA (bipada) por SKU — base da conferência fiscal. */
+  private async separadoPorSku(orgId: string, foId: string): Promise<Map<string, number>> {
+    const { data } = await supabaseAdmin
+      .from('pick_tasks').select('sku, picked_qty')
+      .eq('organization_id', orgId).eq('fulfillment_order_id', foId).neq('status', 'cancelled')
+    const m = new Map<string, number>()
+    for (const r of (data ?? []) as Array<{ sku: string; picked_qty: number | null }>) m.set(r.sku, (m.get(r.sku) ?? 0) + (Number(r.picked_qty) || 0))
+    return m
+  }
+
+  /** Pedido fora do ML (loja/B2B/Shopee): exige NF-e do emissor do e-Click
+   *  autorizada e, na conferência, itens da nota = separado (grava o resultado
+   *  na própria nota, como a conferência manual da Coleta). */
+  private async exigirNotaPropria(orgId: string, foId: string, separado?: Map<string, number>) {
+    const { data } = await supabaseAdmin
+      .from('fulfillment_invoices').select('id, items, access_key')
+      .eq('organization_id', orgId).eq('fulfillment_order_id', foId).eq('status', 'issued').eq('kind', 'venda')
+      .order('created_at', { ascending: false })
+    const notas = ((data ?? []) as Array<{ id: string; items: Array<{ sku: string; qty: number }> | null; access_key: string | null }>).filter((n) => n.access_key)
+    if (notas.length === 0) {
+      throw new BadRequestException('Pedido sem NF-e autorizada — etiqueta NÃO impressa. Emita a nota em Fiscal → Fila e imprima de novo.')
+    }
+    if (!separado) return
+    const itens = notas.flatMap((n) => n.items ?? [])
+    const div = divergenciasNota(itens, separado)
+    const diff = div.map((d) => ({ sku: d.sku, invoiceQty: d.nota, pickedQty: d.separado, ok: false }))
+    await supabaseAdmin.from('fulfillment_invoices')
+      .update({ validation_status: div.length ? 'mismatch' : 'match', validation_diff: diff, validated_at: new Date().toISOString() })
+      .in('id', notas.map((n) => n.id)).eq('organization_id', orgId)
+    if (div.length) throw new BadRequestException(mensagemDivergencia(div))
   }
 }
 

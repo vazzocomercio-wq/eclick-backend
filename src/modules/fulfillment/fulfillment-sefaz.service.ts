@@ -10,6 +10,7 @@ import { FulfillmentFiscalService } from './fulfillment-fiscal.service'
 import { FulfillmentInvoicesService } from './fulfillment-invoices.service'
 import { FulfillmentService, marketplaceCustomer } from './fulfillment.service'
 import { FULFILLMENT_BUCKET } from './fulfillment-labels.service'
+import { fluxoFiscal } from './fulfillment.types'
 import { CompositionService } from '../composition/composition.service'
 import { ShopeeOrdersIngestionService } from '../marketplace/shopee-sync/shopee-orders-ingestion.service'
 import { ShopeeProductSyncService } from '../marketplace/shopee-sync/shopee-product-sync.service'
@@ -203,6 +204,11 @@ export class FulfillmentSefazService {
     if (rows.length === 0) throw new NotFoundException('Pedido não encontrado em orders (sincronize a loja primeiro).')
     if (rows[0].status === 'cancelled') throw new BadRequestException('Pedido cancelado — não emitir NF-e.')
     const platform = rows[0].platform ?? ''
+    // Pedido ML com o emissor do ML ligado (padrão): o e-Click NÃO emite — sairia
+    // nota em duplicidade e ela nem chega ao ML (não há envio da nota pro ML).
+    if (platform === 'mercadolivre' && fluxoFiscal(await this.fulfillment.getSettings(orgId)).emissorNfMl === 'mercadolivre') {
+      throw new BadRequestException('Pedido do Mercado Livre: a NF-e é emitida pelo emissor do próprio ML (configuração da expedição). Emita no Mercado Livre — o e-Click lê a nota de lá na hora da etiqueta.')
+    }
     const shopId = rows[0].channel_account_id
 
     // ── 2. Shopee: refresh AO VIVO (CPF/endereço abertos via etiqueta) ─────
@@ -585,9 +591,12 @@ export class FulfillmentSefazService {
       .from('fulfillment_accounts').select('platform, external_account_id')
       .eq('organization_id', orgId).eq('is_active', false)
     const contasInativas = new Set(((inativas ?? []) as Array<{ platform: string; external_account_id: string }>).map((a) => `${a.platform}:${a.external_account_id}`))
+    // pedidos ML ficam fora da fila quando a nota é do emissor do ML (padrão)
+    const mlPeloMl = fluxoFiscal(await this.fulfillment.getSettings(orgId)).emissorNfMl === 'mercadolivre'
     const porPedido = new Map<string, typeof rows>()
     for (const r of (rows ?? []) as NonNullable<typeof rows>) {
       const o = r as { platform: string | null; seller_id: number | null; channel_account_id: string | null }
+      if (mlPeloMl && o.platform === 'mercadolivre') continue
       const conta = o.platform === 'mercadolivre' ? o.seller_id : o.channel_account_id
       if (conta != null && contasInativas.has(`${o.platform}:${conta}`)) continue
       const k = (r as { external_order_id: string }).external_order_id
