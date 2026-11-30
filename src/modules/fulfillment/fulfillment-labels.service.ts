@@ -26,6 +26,47 @@ export interface LabelResult {
   managed?: boolean        // true = envio gerenciado pelo ML (Full) — sem etiqueta
   note?: string
   logisticType?: string
+  /** NF-e do envio, emitida pelo emissor do ML (lida da API do ML) */
+  nota?: NotaMl
+}
+
+export interface NotaMl {
+  chave: string
+  numero: string
+  serie: string
+  itens: Array<{ sku: string; description: string | null; qty: number; unit_value: number | null }>
+}
+
+export interface LabelOpts {
+  testMode?: boolean
+  /** trava: sem NF-e autorizada não baixa a etiqueta (settings.nf_antes_da_etiqueta) */
+  exigirNota?: boolean
+  /** conferência fiscal: itens SEPARADOS (sku → qtd) contra os itens da nota.
+   *  Ausente = não confere (tela de Etiquetas, que não passa pela separação). */
+  separado?: Map<string, number>
+}
+
+/** Normaliza SKU pra comparar nota × separado (mesma regra da conferência fiscal). */
+export const skuKey = (s: string) => String(s ?? '').trim().toUpperCase()
+
+/** Compara itens da nota × separado. Devolve as linhas divergentes (vazio = bate). */
+export function divergenciasNota(itens: Array<{ sku: string; qty: number }>, separado: Map<string, number>) {
+  const nota = new Map<string, number>()
+  for (const it of itens) nota.set(skuKey(it.sku), (nota.get(skuKey(it.sku)) ?? 0) + (Number(it.qty) || 0))
+  const sep = new Map<string, number>()
+  for (const [sku, q] of separado) sep.set(skuKey(sku), (sep.get(skuKey(sku)) ?? 0) + q)
+  const out: Array<{ sku: string; nota: number; separado: number }> = []
+  for (const sku of new Set([...nota.keys(), ...sep.keys()])) {
+    const n = nota.get(sku) ?? 0, s = sep.get(sku) ?? 0
+    if (n !== s) out.push({ sku, nota: n, separado: s })
+  }
+  return out
+}
+
+export function mensagemDivergencia(div: Array<{ sku: string; nota: number; separado: number }>) {
+  return 'Itens da nota fiscal não batem com o que foi separado — etiqueta NÃO impressa. ' +
+    div.map((d) => `${d.sku}: nota ${d.nota} × separado ${d.separado}`).join('; ') +
+    '. Confira a caixa; se a nota estiver errada, corrija/cancele a NF e emita de novo.'
 }
 
 /** Pedido Mercado Envios Full: o ML cuida do envio, sem etiqueta do vendedor. */
@@ -53,7 +94,7 @@ export class FulfillmentLabelsService {
   /** Gera/recupera a etiqueta de um pedido. Para ML busca a etiqueta REAL;
    *  pra loja/B2B gera ZPL simples. Pedido ML Full devolve format 'NONE'
    *  (envio gerenciado pelo ML — sem etiqueta do vendedor). */
-  async generate(orgId: string, fo: FulfillmentOrderRow, items: Array<{ sku: string; title?: string | null; qty: number }>, opts?: { testMode?: boolean }): Promise<LabelResult> {
+  async generate(orgId: string, fo: FulfillmentOrderRow, items: Array<{ sku: string; title?: string | null; qty: number }>, opts?: LabelOpts): Promise<LabelResult> {
     if (fo.source_type === 'marketplace' && (fo.channel ?? '') === 'mercadolivre') {
       // Modo teste: NÃO chama a API do ML (baixar a etiqueta real marca o envio como
       // "impresso" lá). Gera ZPL SIMULADO pra exercitar o fluxo sem mandar nada à plataforma.
@@ -62,7 +103,7 @@ export class FulfillmentLabelsService {
         return { ...zpl, note: 'TESTE — etiqueta simulada (modo teste: nada enviado ao Mercado Livre).' }
       }
       try {
-        return await this.generateMlLabel(orgId, fo)
+        return await this.generateMlLabel(orgId, fo, opts ?? {})
       } catch (e) {
         if (e instanceof MlFullManagedError) {
           return { format: 'NONE', storagePath: '', trackingCode: e.trackingCode, marketplace: 'mercadolivre', managed: true, note: e.message }
@@ -76,7 +117,7 @@ export class FulfillmentLabelsService {
   }
 
   // ── Mercado Livre ──────────────────────────────────────────────────────
-  private async generateMlLabel(orgId: string, fo: FulfillmentOrderRow): Promise<LabelResult> {
+  private async generateMlLabel(orgId: string, fo: FulfillmentOrderRow, opts: LabelOpts): Promise<LabelResult> {
     const externalId = fo.source_id
     if (!externalId) throw new BadRequestException('Pedido ML sem external_order_id.')
 
@@ -120,7 +161,35 @@ export class FulfillmentLabelsService {
       throw new MlFullManagedError('Pedido Mercado Envios Full — envio gerenciado pelo ML, sem etiqueta pra imprimir.', trackingCode)
     }
 
-    // 3. baixa a etiqueta PDF (Flex/Coletas/XD/Drop-off têm etiqueta do vendedor)
+    // 3. NF-e do envio (emissor do ML) — ANTES de baixar a etiqueta: baixar marca
+    //    o envio como impresso no ML, então a trava tem de vir primeiro.
+    const nf = await this.notaDoEnvioMl(token, contaMl, shipmentId)
+    const danfe = nf ? danfeDaNotaMl(nf) : null
+    if (opts.exigirNota && !danfe) {
+      const st = nf?.status ? ` (situação no ML: ${nf.status})` : ''
+      throw new BadRequestException(`Nota fiscal ainda não autorizada no Mercado Livre${st} — etiqueta NÃO impressa. Emita a NF-e do pedido no Mercado Livre (Vendas → Notas fiscais) e imprima de novo.`)
+    }
+    const nota: NotaMl | undefined = danfe ? {
+      chave: danfe.chave, numero: danfe.numero, serie: danfe.serie,
+      itens: ((nf?.items ?? []) as Array<Record<string, any>>).map((i) => ({
+        sku: String(i.attributes?.sku ?? ''),
+        description: (i.product_name as string | undefined) ?? null,
+        qty: Number(i.quantity) || 0,
+        unit_value: Number(i.quantity) ? Math.round((Number(i.total_amount) / Number(i.quantity)) * 100) / 100 : null,
+      })),
+    } : undefined
+
+    // 4. conferência fiscal: itens da nota × separado (só quando passou pela separação)
+    if (opts.separado && nota) {
+      if (nota.itens.some((i) => !i.sku)) {
+        this.logger.warn(`[labels] envio ${shipmentId}: item da nota sem SKU — conferência fiscal pulada`)
+      } else {
+        const div = divergenciasNota(nota.itens, opts.separado)
+        if (div.length) throw new BadRequestException(mensagemDivergencia(div))
+      }
+    }
+
+    // 5. baixa a etiqueta PDF (Flex/Coletas/XD/Drop-off têm etiqueta do vendedor)
     let labelRes
     try {
       labelRes = await axios.get(
@@ -131,37 +200,40 @@ export class FulfillmentLabelsService {
       const status = (e as { response?: { status?: number } })?.response?.status
       throw new BadRequestException(`Etiqueta ML indisponível${substatus ? ` (status do envio: ${substatus})` : ''}${status ? ` [HTTP ${status}]` : ''}. Confirme que o envio está pronto para impressão.`)
     }
-    const buffer = await this.juntarDanfe(token, contaMl, shipmentId, Buffer.from(labelRes.data))
+    // 6. etiqueta ÚNICA: o PDF do ML vem com 2 páginas (etiqueta + DANFE) e
+    //    gastava 2 etiquetas → 1 página 100x150 com o DANFE no rodapé
+    //    (ver ml-label-danfe.ts). Falhou a montagem → PDF original do ML.
+    let buffer = Buffer.from(labelRes.data)
+    if (danfe) {
+      try {
+        buffer = await etiquetaComDanfe(buffer, danfe)
+      } catch (e) {
+        this.logger.warn(`[labels] envio ${shipmentId}: DANFE não juntado (${(e as Error).message}) — etiqueta ML original`)
+      }
+    }
     const storagePath = `${orgId}/labels/${randomUUID()}.pdf`
     const { error } = await supabaseAdmin.storage
       .from(FULFILLMENT_BUCKET)
       .upload(storagePath, buffer, { contentType: 'application/pdf', upsert: false })
     if (error) throw new BadRequestException(`Falha ao salvar etiqueta: ${error.message}`)
 
-    return { format: 'PDF', storagePath, trackingCode, marketplace: 'mercadolivre', logisticType: logisticType ?? undefined }
+    return { format: 'PDF', storagePath, trackingCode, marketplace: 'mercadolivre', logisticType: logisticType ?? undefined, nota }
   }
 
-  /** Etiqueta ÚNICA: o PDF do ML vem com 2 páginas (etiqueta + DANFE
-   *  simplificado) e gastava 2 etiquetas. Busca a nota do envio na API do ML
-   *  e devolve 1 página 100x150 com o DANFE no rodapé (ver ml-label-danfe.ts).
-   *  Sem nota emitida pelo ML (ou qualquer falha) → devolve o PDF original:
-   *  a montagem NUNCA impede a expedição. */
-  private async juntarDanfe(token: string, sellerId: number, shipmentId: string | number, pdfMl: Buffer): Promise<Buffer> {
+  /** NF-e do envio no emissor do ML (GET /users/{seller}/invoices/shipments/{id}).
+   *  404 = nenhuma nota emitida ainda → null. Outra falha → null + log (a trava
+   *  decide se segue). */
+  private async notaDoEnvioMl(token: string, sellerId: number, shipmentId: string | number): Promise<Record<string, any> | null> {
     try {
-      const { data: nf } = await axios.get(
+      const { data } = await axios.get(
         `https://api.mercadolibre.com/users/${sellerId}/invoices/shipments/${shipmentId}`,
         { headers: { Authorization: `Bearer ${token}` }, timeout: 15_000 },
       )
-      const danfe = danfeDaNotaMl(nf)
-      if (!danfe) {
-        this.logger.warn(`[labels] envio ${shipmentId}: nota não autorizada/sem chave — etiqueta ML original`)
-        return pdfMl
-      }
-      return await etiquetaComDanfe(pdfMl, danfe)
+      return (data ?? null) as Record<string, any> | null
     } catch (e) {
       const status = (e as { response?: { status?: number } })?.response?.status
-      this.logger.warn(`[labels] envio ${shipmentId}: DANFE não juntado (${status ? `HTTP ${status}` : (e as Error).message}) — etiqueta ML original`)
-      return pdfMl
+      if (status !== 404) this.logger.warn(`[labels] envio ${shipmentId}: nota do ML indisponível (${status ? `HTTP ${status}` : (e as Error).message})`)
+      return null
     }
   }
 

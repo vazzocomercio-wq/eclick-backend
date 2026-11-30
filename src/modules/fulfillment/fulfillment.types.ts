@@ -68,6 +68,28 @@ export interface FulfillmentSettings {
   settings:                     Record<string, unknown>
 }
 
+/** Fluxo fiscal da expedição — chaves dentro de `settings.settings` (jsonb).
+ *  • nf_antes_da_etiqueta (padrão SIM): sem NF-e autorizada a etiqueta não sai,
+ *    e na conferência os itens da nota têm de bater com o separado.
+ *  • emissor_nf_ml (padrão 'mercadolivre'): quem emite a NF dos pedidos do ML.
+ *    'mercadolivre' = emissor do próprio ML → o emissor do e-Click NÃO emite
+ *    pedido ML (evita nota em duplicidade); a etiqueta lê a nota da API do ML.
+ *  • test_mode: etiqueta ML simulada (nada vai ao ML) e trava fiscal desligada. */
+export interface FluxoFiscal {
+  testMode: boolean
+  nfAntesDaEtiqueta: boolean
+  emissorNfMl: 'mercadolivre' | 'eclick'
+}
+
+export function fluxoFiscal(s: Pick<FulfillmentSettings, 'settings'> | null | undefined): FluxoFiscal {
+  const x = (s?.settings ?? {}) as { test_mode?: unknown; nf_antes_da_etiqueta?: unknown; emissor_nf_ml?: unknown }
+  return {
+    testMode: x.test_mode === true,
+    nfAntesDaEtiqueta: x.nf_antes_da_etiqueta !== false,
+    emissorNfMl: x.emissor_nf_ml === 'eclick' ? 'eclick' : 'mercadolivre',
+  }
+}
+
 export const DEFAULT_FULFILLMENT_SETTINGS: Omit<FulfillmentSettings, 'organization_id'> = {
   ai_damage_triage_enabled:     false,
   ai_pack_verification_enabled: false,
