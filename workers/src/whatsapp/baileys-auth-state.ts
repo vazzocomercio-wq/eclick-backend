@@ -41,6 +41,8 @@ interface PersistedAuth {
 export interface BaileysAuthHandle {
   state: AuthenticationState
   saveCreds: () => Promise<void>
+  /** Espera a gravação pendente terminar (antes de encerrar o processo). */
+  flush: () => Promise<void>
   /** Limpa todo o auth state (usado em DisconnectReason.loggedOut). */
   clear: () => Promise<void>
 }
@@ -70,17 +72,30 @@ export async function loadAuthState(channelId: string): Promise<BaileysAuthHandl
     : {}
 
   // Persiste o jsonb inteiro (replace). KeyMap em memória JÁ é o estado completo.
-  async function persist(): Promise<void> {
+  //
+  // FILA (fix "Aguardando mensagem", 08/12/2026): antes cada keys.set disparava
+  // um persist() em paralelo. Como cada um lê a row, mescla e regrava o jsonb
+  // INTEIRO, uma gravação que tirou a foto antes podia terminar DEPOIS e apagar
+  // chaves mais novas. No restart o worker voltava com contadores velhos
+  // ("MessageCounterError: Key used already") e o celular não abria as
+  // mensagens. Agora: 1 gravação por vez; pedidos que chegam durante uma
+  // gravação viram UMA gravação seguinte (sempre do estado mais novo); falha
+  // de rede tenta de novo em vez de perder a chave calada.
+  let writing: Promise<void> | null = null
+  let dirty = false
+
+  async function writeOnce(): Promise<void> {
     const serialized: PersistedAuth = JSON.parse(
       JSON.stringify({ creds, keys }, BufferJSON.replacer),
     ) as PersistedAuth
 
     // Mescla baileys_auth no credentials existente (não sobrescreve outros campos).
-    const { data: row } = await supabase
+    const { data: row, error: readErr } = await supabase
       .from('channels')
       .select('credentials')
       .eq('id', channelId)
       .maybeSingle()
+    if (readErr) throw new Error(readErr.message)
 
     const current =
       ((row?.credentials as Record<string, unknown> | null) ?? {}) as Record<string, unknown>
@@ -91,11 +106,43 @@ export async function loadAuthState(channelId: string): Promise<BaileysAuthHandl
       .from('channels')
       .update({ credentials: merged })
       .eq('id', channelId)
+    if (upErr) throw new Error(upErr.message)
+  }
 
-    if (upErr) {
-      // eslint-disable-next-line no-console
-      console.warn(`[baileys-auth] persist(${channelId}) falhou: ${upErr.message}`)
+  async function drain(): Promise<void> {
+    let falhas = 0
+    while (dirty) {
+      dirty = false
+      try {
+        await writeOnce()
+        falhas = 0
+      } catch (err) {
+        dirty = true
+        falhas++
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[baileys-auth] persist(${channelId}) falhou (tentativa ${falhas}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+        // Desiste desta rodada; a próxima chamada a persist() tenta de novo
+        // (dirty continua true, então o estado novo não se perde).
+        if (falhas >= 5) return
+        await new Promise((r) => setTimeout(r, 1000 * falhas))
+      }
     }
+  }
+
+  function persist(): Promise<void> {
+    dirty = true
+    if (!writing) {
+      writing = drain().finally(() => {
+        writing = null
+      })
+    }
+    return writing
+  }
+
+  async function flush(): Promise<void> {
+    while (writing) await writing
   }
 
   const state: AuthenticationState = {
@@ -136,7 +183,10 @@ export async function loadAuthState(channelId: string): Promise<BaileysAuthHandl
   return {
     state,
     saveCreds: persist,
+    flush,
     clear: async () => {
+      // Espera gravação em curso, senão ela recriaria o baileys_auth apagado.
+      await flush()
       const { data: row } = await supabase
         .from('channels')
         .select('credentials')
