@@ -37,6 +37,19 @@ interface SessionContext {
 const JID_CACHE_TTL_MS = 24 * 3600 * 1000  // 24h
 const JID_CACHE_NEGATIVE_TTL_MS = 30 * 60 * 1000  // 30min pra exists=false (evita re-tentar errado por dia inteiro)
 
+/**
+ * Mensagens enviadas ficam guardadas em memória por 24h pra atender o
+ * "retry receipt": quando o celular do destinatário NÃO consegue abrir a
+ * mensagem (chave fora de sincronia), ele pede reenvio e o Baileys chama
+ * `getMessage(key)`. Sem isso (default = undefined) o reenvio nunca acontecia
+ * e a mensagem ficava pra sempre em "Aguardando mensagem" (fix 08/12/2026).
+ */
+const SENT_CACHE_TTL_MS = 24 * 3600 * 1000
+const SENT_CACHE_MAX = 2000
+
+/** Conexão tomada por outra instância (deploy com sobreposição no Railway). */
+const REPLACED_BACKOFF_MS = 45_000
+
 export class BaileysSession {
   private sock: WASocket | null = null
   private auth: BaileysAuthHandle | null = null
@@ -53,6 +66,9 @@ export class BaileysSession {
    * Entry com `jid=null` indica número sem WhatsApp (TTL menor).
    */
   private readonly jidCache = new Map<string, { jid: string | null; expiresAt: number }>()
+
+  /** id da mensagem → conteúdo enviado (pra reenvio quando o celular pede). */
+  private readonly sentCache = new Map<string, { message: WAMessageContent; expiresAt: number }>()
 
   private readonly logger = pino({
     level: process.env.BAILEYS_LOG_LEVEL ?? 'warn',
@@ -78,7 +94,12 @@ export class BaileysSession {
     this.connecting = true
 
     try {
-      this.auth = await loadAuthState(this.ctx.channelId)
+      // Reconexão REAPROVEITA o auth em memória (é o estado mais novo). Antes
+      // relia do banco a cada queda — se a última gravação ainda não tinha
+      // terminado, voltava com chaves velhas e dessincronizava com o celular.
+      if (!this.auth) {
+        this.auth = await loadAuthState(this.ctx.channelId)
+      }
       const { version } = await fetchLatestBaileysVersion()
 
       this.sock = makeWASocket({
@@ -89,6 +110,7 @@ export class BaileysSession {
         logger: this.logger as never,
         syncFullHistory: false,
         markOnlineOnConnect: false,
+        getMessage: async (key) => this.getSentMessage(key.id),
       })
 
       this.sock.ev.on('creds.update', () => {
@@ -120,6 +142,32 @@ export class BaileysSession {
     this.terminated = true
     this.sock?.end(undefined)
     this.sock = null
+    // Garante que a última chave foi pro banco antes do processo sair
+    // (SIGTERM do deploy) — senão a próxima instância sobe com chave velha.
+    await this.auth?.flush().catch(() => {})
+  }
+
+  private rememberSent(id: string, message: WAMessageContent): void {
+    const now = Date.now()
+    // Map mantém ordem de inserção → os primeiros são os mais velhos.
+    for (const [k, v] of this.sentCache) {
+      if (v.expiresAt <= now || this.sentCache.size >= SENT_CACHE_MAX) this.sentCache.delete(k)
+      else break
+    }
+    this.sentCache.set(id, { message, expiresAt: now + SENT_CACHE_TTL_MS })
+  }
+
+  private async getSentMessage(id: string | null | undefined): Promise<WAMessageContent | undefined> {
+    if (!id) return undefined
+    const hit = this.sentCache.get(id)
+    if (!hit || hit.expiresAt <= Date.now()) {
+      // eslint-disable-next-line no-console
+      console.warn(`[baileys ${this.ctx.channelId}] reenvio pedido pra msg ${id} que não está no cache`)
+      return undefined
+    }
+    // eslint-disable-next-line no-console
+    console.log(`[baileys ${this.ctx.channelId}] reenviando msg ${id} (celular pediu retry)`)
+    return hit.message
   }
 
   // ──────────────────────────────────────────────────────────
@@ -183,6 +231,7 @@ export class BaileysSession {
     if (!result?.key?.id) {
       throw new Error('send_failed: Baileys não retornou messageId')
     }
+    if (result.message) this.rememberSent(result.key.id, result.message)
     return result.key.id
   }
 
@@ -339,6 +388,7 @@ export class BaileysSession {
 
       if (isLoggedOut) {
         await this.auth?.clear()
+        this.auth = null  // próximo pareamento começa do zero
         await this.markChannelDisconnected(reason)
         void broadcastRealtime({
           org_id: this.ctx.orgId,
@@ -356,8 +406,16 @@ export class BaileysSession {
       // pareamento). Baileys orienta a simplesmente reabrir o socket com
       // o mesmo auth state — reconexão silenciosa.
       if (this.terminated) return
+      // 440 = outra instância abriu a MESMA sessão (deploy do Railway sobe a
+      // nova antes de matar a velha). Reconectar em 1s criava um pingue-pongue
+      // em que as duas usavam e gravavam as mesmas chaves → dessincronia.
+      // Espera a velha morrer (SIGTERM) antes de tentar de novo.
+      const replaced = code === DisconnectReason.connectionReplaced
+      const delayMs = replaced ? REPLACED_BACKOFF_MS : 1000
       // eslint-disable-next-line no-console
-      console.log(`[baileys ${this.ctx.channelId}] auto-restart em 1s (transient disconnect)`)
+      console.log(
+        `[baileys ${this.ctx.channelId}] auto-restart em ${delayMs / 1000}s (${replaced ? 'conexão tomada por outra instância' : 'transient disconnect'})`,
+      )
       setTimeout(() => {
         if (this.terminated) return
         void this.start().catch((err) => {
@@ -367,7 +425,7 @@ export class BaileysSession {
             err instanceof Error ? err.message : err,
           )
         })
-      }, 1000)
+      }, delayMs)
     }
   }
 

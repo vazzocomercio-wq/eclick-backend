@@ -9,6 +9,7 @@
  * `channel_type='whatsapp_free'` e `status IN (active|pending|error)`.
  */
 
+import './whatsapp/redact-libsignal-logs.js'  // 1º: tira chaves privadas dos logs
 import 'dotenv/config'
 import { BaileysManager } from './whatsapp/baileys.manager.js'
 import { InternalServer } from './internal-server.js'
