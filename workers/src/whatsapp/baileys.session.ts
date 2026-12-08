@@ -2,6 +2,7 @@ import {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
   makeWASocket,
   type WASocket,
   type WAMessage,
@@ -69,6 +70,8 @@ export class BaileysSession {
 
   /** id da mensagem → conteúdo enviado (pra reenvio quando o celular pede). */
   private readonly sentCache = new Map<string, { message: WAMessageContent; expiresAt: number }>()
+  /** Envios em andamento (id já decidido, sendMessage ainda não voltou). */
+  private readonly pendingSends = new Map<string, Promise<unknown>>()
 
   private readonly logger = pino({
     level: process.env.BAILEYS_LOG_LEVEL ?? 'warn',
@@ -159,6 +162,12 @@ export class BaileysSession {
 
   private async getSentMessage(id: string | null | undefined): Promise<WAMessageContent | undefined> {
     if (!id) return undefined
+    // Retry pode chegar enquanto o sendMessage dessa mesma msg ainda não
+    // voltou — espera (até 15s) em vez de responder "não tenho".
+    const pending = this.pendingSends.get(id)
+    if (pending && !this.sentCache.has(id)) {
+      await Promise.race([pending, new Promise((r) => setTimeout(r, 15_000))])
+    }
     const hit = this.sentCache.get(id)
     if (!hit || hit.expiresAt <= Date.now()) {
       // eslint-disable-next-line no-console
@@ -227,12 +236,22 @@ export class BaileysSession {
       }
     }
 
-    const result = await this.sock.sendMessage(jid, payload)
-    if (!result?.key?.id) {
-      throw new Error('send_failed: Baileys não retornou messageId')
+    // id decidido AQUI pra registrar o envio como "em andamento" antes de a
+    // mensagem sair — o pedido de reenvio do celular pode chegar antes de o
+    // sendMessage voltar.
+    const messageId = generateMessageIDV2(this.sock.user?.id)
+    const sending = this.sock.sendMessage(jid, payload, { messageId })
+    this.pendingSends.set(messageId, sending.catch(() => undefined))
+    try {
+      const result = await sending
+      if (!result?.key?.id) {
+        throw new Error('send_failed: Baileys não retornou messageId')
+      }
+      if (result.message) this.rememberSent(result.key.id, result.message)
+      return result.key.id
+    } finally {
+      this.pendingSends.delete(messageId)
     }
-    if (result.message) this.rememberSent(result.key.id, result.message)
-    return result.key.id
   }
 
   isReady(): boolean {
