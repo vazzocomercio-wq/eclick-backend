@@ -175,7 +175,12 @@ export async function loadAuthState(channelId: string): Promise<BaileysAuthHandl
             }
           }
         }
-        await persist()
+        // NÃO espera o banco: o estado em memória já é o oficial e a fila
+        // grava em seguida (flush() no stop cobre o SIGTERM). Esperar aqui
+        // segurava o sock.sendMessage ~centenas de ms DEPOIS de a mensagem
+        // já ter saído — o retry do celular chegava antes de o worker saber
+        // o que tinha enviado (visto em produção 08/12, msg 3EB07DDD…).
+        void persist()
       },
     },
   }
