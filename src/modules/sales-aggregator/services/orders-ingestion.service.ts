@@ -187,6 +187,10 @@ export class OrdersIngestionService {
       // F12 Sprint 1 — auto-ingestão pro fulfillment (best-effort, gated por org)
       void this.fulfillment.autoIngestMarketplaceOrder(orgId, String(externalOrderId))
     }
+    // M2 — cancelado no ML: tira da fila do CD na hora (a varredura de 30 min é a rede)
+    if (order.status === 'cancelled') {
+      void this.fulfillment.cancelFromMarketplace(orgId, String(externalOrderId))
+    }
 
     // Baixa de estoque (Estoque Unificado F3): venda paga decrementa o
     // ledger, cancelamento estorna. Idempotente via stock_movements, então

@@ -397,9 +397,22 @@ export class FulfillmentController {
     return this.svc.scanItem(this.org(u), u.id, id, body.code)
   }
 
+  /** Concluir item sem bipar — só supervisor, com motivo (M16). */
   @Post('pick-tasks/:id/complete')
-  pickComplete(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {
-    return this.svc.pickComplete(this.org(u), u.id, id)
+  pickComplete(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.svc.pickComplete(this.org(u), u.id, id, body?.reason ?? '')
+  }
+
+  /** Supervisor: tira do bloqueio (volta pra etapa onde parou) — M7. */
+  @Post('orders/:foId/unblock')
+  unblockOrder(@ReqUser() u: ReqUserPayload, @Param('foId') foId: string, @Body() body: { note?: string }) {
+    return this.svc.unblockOrder(this.org(u), u.id, foId, body?.note)
+  }
+
+  /** Supervisor: cancela o pedido no CD, com motivo — M7. */
+  @Post('orders/:foId/cancel')
+  cancelOrder(@ReqUser() u: ReqUserPayload, @Param('foId') foId: string, @Body() body: { reason?: string }) {
+    return this.svc.cancelOrderBySupervisor(this.org(u), u.id, foId, body?.reason ?? '')
   }
 
   @Post('pick-tasks/:id/block')
