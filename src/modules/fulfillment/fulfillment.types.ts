@@ -34,6 +34,7 @@ export interface BoardCard {
   logisticType: string | null
   customerName: string | null
   status:       string
+  blockReason?: string | null
 }
 
 export interface FulfillmentCustomer {

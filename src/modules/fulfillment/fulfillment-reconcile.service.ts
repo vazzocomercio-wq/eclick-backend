@@ -35,5 +35,20 @@ export class FulfillmentReconcileService {
     } catch (e) {
       this.logger.warn(`[reconcile] tick falhou: ${(e as Error).message}`)
     }
+    await this.sweepAll()
+  }
+
+  /** Cancelado no marketplace / Full → sai da fila do CD. Roda em TODA org que tem
+   *  CD configurado (mesmo com auto-ingestão desligada pode haver pedido aberto). */
+  private async sweepAll(): Promise<void> {
+    try {
+      const { data: orgs } = await supabaseAdmin.from('fulfillment_settings').select('organization_id')
+      for (const o of (orgs ?? []) as Array<{ organization_id: string }>) {
+        try { await this.fulfillment.sweepMarketplaceClosed(o.organization_id) }
+        catch (e) { this.logger.warn(`[sweep] org=${o.organization_id.slice(0, 8)}: ${(e as Error).message}`) }
+      }
+    } catch (e) {
+      this.logger.warn(`[sweep] tick falhou: ${(e as Error).message}`)
+    }
   }
 }

@@ -141,10 +141,14 @@ export class FulfillmentService {
       if (!externalId) throw new BadRequestException('Informe externalOrderId ou orderId do pedido de marketplace.')
       const { data: rows } = await supabaseAdmin
         .from('orders')
-        .select('id, sku, product_title, quantity, sale_price, buyer_name, buyer_doc_number, buyer_phone, raw_data, platform, seller_id, channel_account_id')
+        .select('id, sku, product_title, quantity, sale_price, buyer_name, buyer_doc_number, buyer_phone, raw_data, platform, seller_id, channel_account_id, status')
         .eq('organization_id', orgId).eq('external_order_id', externalId)
-      const orderRows = (rows ?? []) as Array<{ id: string; sku: string; product_title: string | null; quantity: number; sale_price: number | null; buyer_name: string | null; buyer_doc_number: string | null; buyer_phone: string | null; raw_data: Record<string, unknown> | null; platform: string | null; seller_id: number | null; channel_account_id: string | null }>
+      const orderRows = (rows ?? []) as Array<{ id: string; sku: string; product_title: string | null; quantity: number; sale_price: number | null; buyer_name: string | null; buyer_doc_number: string | null; buyer_phone: string | null; raw_data: Record<string, unknown> | null; platform: string | null; seller_id: number | null; channel_account_id: string | null; status: string | null }>
       if (orderRows.length === 0) throw new NotFoundException('Pedido de marketplace não encontrado.')
+      // M1 — Full: o ML separa e envia do galpão dele; nada a separar aqui.
+      if (orderRows.some((r) => logisticTypeOf(r.raw_data) === 'fulfillment')) throw new BadRequestException(MSG_FULL)
+      // M2 — pedido já cancelado no marketplace não entra na fila.
+      if (orderRows.every((r) => isClosedStatus(r.status))) throw new BadRequestException('Pedido cancelado no marketplace — não entra na fila do CD.')
       sourceId = externalId
       reference = externalId
       channel = channel ?? orderRows[0].platform ?? 'mercadolivre'
@@ -247,6 +251,8 @@ export class FulfillmentService {
     if (input.source === 'marketplace' && sourceId) {
       timing = await this.accounts.fetchMlTiming(orgId, sourceId, sellerId ?? undefined)
     }
+    // M1 — segunda checagem: o tipo logístico real vem do shipment (o raw pode não ter).
+    if (timing?.logisticType === 'fulfillment') throw new BadRequestException(MSG_FULL)
     const effectiveDeadline = timing?.handlingDeadline ?? slaDeadline
 
     // Cria o fulfillment_order
@@ -394,9 +400,12 @@ export class FulfillmentService {
     }
     if (s.auto_ingest_sources.includes('marketplace')) {
       const { data: orows } = await supabaseAdmin
-        .from('orders').select('external_order_id')
+        .from('orders').select('external_order_id, lt:raw_data->shipping->>logistic_type')
         .eq('organization_id', orgId).eq('status', 'paid').gte('created_at', since).not('external_order_id', 'is', null).limit(2000)
-      const exts = [...new Set((orows ?? []).map((r) => (r as { external_order_id: string }).external_order_id))]
+      // Full fica de fora: senão a reconciliação tentaria (e gastaria chamada ao ML) a cada 30 min
+      const linhas = (orows ?? []) as unknown as Array<{ external_order_id: string; lt: string | null }>
+      const full = new Set(linhas.filter((r) => r.lt === 'fulfillment').map((r) => r.external_order_id))
+      const exts = [...new Set(linhas.map((r) => r.external_order_id))].filter((e) => !full.has(e))
       for (const ext of exts) {
         if (!haveMk.has(ext)) { await this.autoIngestMarketplaceOrder(orgId, ext); marketplace++ }
       }
@@ -404,6 +413,128 @@ export class FulfillmentService {
     if (storefront + marketplace > 0) this.logger.log(`[reconcile] org=${orgId.slice(0, 8)} storefront=${storefront} marketplace=${marketplace}`)
     return { storefront, marketplace }
   }
+
+  // ════════════════════════════════════════════════════════════════════
+  // CANCELAMENTO / FULL / DESBLOQUEIO (estreia do CD — M1, M2, M7)
+  // ════════════════════════════════════════════════════════════════════
+
+  /** Varredura (cron de 30 min, TODA org com CD — independe da auto-ingestão):
+   *  pedido de marketplace ainda aberto no CD cujo pedido de origem foi
+   *  cancelado/reembolsado → cancela no CD; envio Full → sai da fila.
+   *  Pega todos os caminhos de entrada (webhook ML, sync por período, Shopee). */
+  async sweepMarketplaceClosed(orgId: string): Promise<{ cancelled: number; full: number }> {
+    const { data } = await supabaseAdmin
+      .from('fulfillment_orders').select('id, source_id, logistic_type')
+      .eq('organization_id', orgId).eq('source_type', 'marketplace')
+      .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
+      .not('source_id', 'is', null).limit(1000)
+    const fos = (data ?? []) as Array<{ id: string; source_id: string; logistic_type: string | null }>
+    if (fos.length === 0) return { cancelled: 0, full: 0 }
+    const porPedido = new Map<string, Array<{ status: string | null; lt: string | null }>>()
+    const ids = [...new Set(fos.map((f) => f.source_id))]
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data: rows } = await supabaseAdmin
+        .from('orders').select('external_order_id, status, lt:raw_data->shipping->>logistic_type')
+        .eq('organization_id', orgId).in('external_order_id', ids.slice(i, i + 200))
+      for (const r of (rows ?? []) as unknown as Array<{ external_order_id: string; status: string | null; lt: string | null }>) {
+        const k = String(r.external_order_id)
+        if (!porPedido.has(k)) porPedido.set(k, [])
+        porPedido.get(k)!.push({ status: r.status, lt: r.lt })
+      }
+    }
+    let cancelled = 0, full = 0
+    for (const fo of fos) {
+      const linhas = porPedido.get(fo.source_id) ?? []
+      if (fo.logistic_type === 'fulfillment' || linhas.some((l) => l.lt === 'fulfillment')) {
+        await this.cancelFo(orgId, fo.id, MSG_FULL); full++
+      } else if (linhas.length > 0 && linhas.every((l) => isClosedStatus(l.status))) {
+        await this.cancelFo(orgId, fo.id, 'Cancelado no marketplace'); cancelled++
+      }
+    }
+    if (cancelled + full > 0) this.logger.log(`[sweep] org=${orgId.slice(0, 8)} cancelados=${cancelled} full=${full}`)
+    return { cancelled, full }
+  }
+
+  /** Webhook de pedido cancelado (ML): cancela já, sem esperar a varredura. Best-effort. */
+  async cancelFromMarketplace(orgId: string, externalOrderId: string): Promise<void> {
+    try {
+      const { data } = await supabaseAdmin
+        .from('fulfillment_orders').select('id')
+        .eq('organization_id', orgId).eq('source_type', 'marketplace').eq('source_id', externalOrderId)
+        .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
+      for (const fo of (data ?? []) as Array<{ id: string }>) {
+        const r = await this.cancelFo(orgId, fo.id, 'Cancelado no marketplace')
+        this.logger.log(`[cancel] marketplace ${externalOrderId} → fo=${fo.id.slice(0, 8)} cancelado (separado=${r.hadPicked})`)
+      }
+    } catch (e) {
+      this.logger.warn(`[cancel] marketplace ${externalOrderId} falhou (best-effort): ${(e as Error).message}`)
+    }
+  }
+
+  /** Supervisor tira o pedido do bloqueio e ele volta pra etapa onde parou (M7). */
+  async unblockOrder(orgId: string, userId: string, foId: string, note?: string) {
+    const { data: foRow } = await supabaseAdmin
+      .from('fulfillment_orders').select('id, status, warehouse_id, block_reason')
+      .eq('id', foId).eq('organization_id', orgId).maybeSingle()
+    const fo = foRow as { id: string; status: string; warehouse_id: string; block_reason: string | null } | null
+    if (!fo) throw new NotFoundException('Pedido de separação não encontrado.')
+    if (fo.status !== 'blocked') throw new BadRequestException('Este pedido não está bloqueado.')
+    await this.assertCan(orgId, userId, fo.warehouse_id, 'supervise')
+
+    const { data: tRows } = await supabaseAdmin
+      .from('pick_tasks').select('id, status, picked_qty')
+      .eq('organization_id', orgId).eq('fulfillment_order_id', foId).neq('status', 'cancelled')
+    const tasks = (tRows ?? []) as Array<{ id: string; status: string; picked_qty: number | null }>
+    for (const t of tasks.filter((x) => x.status === 'blocked')) {
+      const volta = (t.picked_qty ?? 0) > 0 ? 'in_progress' : 'pending'
+      await supabaseAdmin.from('pick_tasks').update({ status: volta, block_reason: null }).eq('id', t.id).eq('organization_id', orgId)
+      t.status = volta
+    }
+    const tudoSeparado = tasks.length > 0 && tasks.every((t) => t.status === 'picked')
+    const algumBipado = tasks.some((t) => (t.picked_qty ?? 0) > 0)
+    const novo = tudoSeparado ? 'packing' : algumBipado ? 'picking' : 'received'
+    await supabaseAdmin.from('fulfillment_orders').update({ status: novo, block_reason: null }).eq('id', foId).eq('organization_id', orgId)
+    await supabaseAdmin.from('pack_tasks')
+      .update({ status: tudoSeparado ? 'ready_to_pack' : 'awaiting_pick', block_reason: null })
+      .eq('fulfillment_order_id', foId).eq('organization_id', orgId).in('status', ['blocked', 'awaiting_pick'])
+    await this.log(orgId, userId, 'unblock', { warehouseId: fo.warehouse_id, fulfillmentOrderId: foId, payload: { acao: 'retomar', motivo_bloqueio: fo.block_reason, nota: note ?? null, voltou_para: novo } })
+    return { ok: true, status: novo }
+  }
+
+  /** Supervisor cancela o pedido no CD (ex.: item em falta sem reposição) — M7. */
+  async cancelOrderBySupervisor(orgId: string, userId: string, foId: string, reason: string) {
+    const motivo = (reason ?? '').trim()
+    if (motivo.length < 3) throw new BadRequestException('Informe o motivo do cancelamento.')
+    const { data: foRow } = await supabaseAdmin
+      .from('fulfillment_orders').select('id, status, warehouse_id')
+      .eq('id', foId).eq('organization_id', orgId).maybeSingle()
+    const fo = foRow as { id: string; status: string; warehouse_id: string } | null
+    if (!fo) throw new NotFoundException('Pedido de separação não encontrado.')
+    if (['shipped', 'cancelled'].includes(fo.status)) throw new BadRequestException(`Pedido já está '${fo.status}'.`)
+    await this.assertCan(orgId, userId, fo.warehouse_id, 'supervise')
+    const r = await this.cancelFo(orgId, foId, `Cancelado pelo supervisor: ${motivo}`)
+    await this.log(orgId, userId, 'unblock', { warehouseId: fo.warehouse_id, fulfillmentOrderId: foId, payload: { acao: 'cancelar', motivo, separado: r.hadPicked } })
+    return { ok: true, devolverPrateleira: r.hadPicked }
+  }
+
+  /** Cancela no CD: pedido → 'cancelled', tarefas abertas → canceladas, conferência
+   *  travada. Se já havia item bipado, o motivo pede a devolução à prateleira e o
+   *  pedido aparece 48 h no painel ("Devolver à prateleira"). */
+  private async cancelFo(orgId: string, foId: string, reason: string): Promise<{ hadPicked: boolean }> {
+    const { data } = await supabaseAdmin
+      .from('pick_tasks').select('picked_qty').eq('organization_id', orgId).eq('fulfillment_order_id', foId)
+    const hadPicked = ((data ?? []) as Array<{ picked_qty: number | null }>).some((t) => (t.picked_qty ?? 0) > 0)
+    const motivo = hadPicked ? `${reason} — ${DEVOLVER}` : reason
+    await supabaseAdmin.from('fulfillment_orders').update({ status: 'cancelled', block_reason: motivo })
+      .eq('id', foId).eq('organization_id', orgId).not('status', 'in', '(shipped,cancelled)')
+    await supabaseAdmin.from('pick_tasks').update({ status: 'cancelled' })
+      .eq('fulfillment_order_id', foId).eq('organization_id', orgId).in('status', ['pending', 'in_progress', 'blocked'])
+    // pack_tasks não tem 'cancelled' no CHECK → 'blocked' (some da fila de conferência)
+    await supabaseAdmin.from('pack_tasks').update({ status: 'blocked', block_reason: motivo })
+      .eq('fulfillment_order_id', foId).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress', 'packed'])
+    return { hadPicked }
+  }
+
 
   // ════════════════════════════════════════════════════════════════════
   // OPERADORES + ENFORCEMENT DE PAPÉIS (Sprint 2)
@@ -598,13 +729,18 @@ export class FulfillmentService {
     return { ok: true, matched: true, picked_qty: pickedQty, expected_qty: task.expected_qty, status: full ? 'picked' : 'in_progress' }
   }
 
-  async pickComplete(orgId: string, userId: string, taskId: string) {
+  /** Concluir item SEM bipar (M16): exceção de supervisor, sempre com motivo no log.
+   *  A tela do separador não usa — conclui bipando. */
+  async pickComplete(orgId: string, userId: string, taskId: string, reason: string) {
     const task = await this.getPickTask(orgId, taskId)
-    await this.assertCan(orgId, userId, task.warehouse_id, 'pick')
+    await this.assertCan(orgId, userId, task.warehouse_id, 'supervise')
+    const motivo = (reason ?? '').trim()
+    if (motivo.length < 3) throw new BadRequestException('Concluir sem bipar exige o motivo (ex.: etiqueta do produto ilegível).')
+    if (!['pending', 'in_progress'].includes(task.status)) throw new BadRequestException(`Tarefa já está '${task.status}'.`)
     await supabaseAdmin.from('pick_tasks')
       .update({ status: 'picked', picked_qty: task.expected_qty, picked_at: new Date().toISOString(), picked_by: userId })
       .eq('id', taskId).eq('organization_id', orgId)
-    await this.log(orgId, userId, 'pick_complete', { warehouseId: task.warehouse_id, pickTaskId: taskId, fulfillmentOrderId: task.fulfillment_order_id })
+    await this.log(orgId, userId, 'pick_complete', { warehouseId: task.warehouse_id, pickTaskId: taskId, fulfillmentOrderId: task.fulfillment_order_id, payload: { sem_bipar: true, motivo, faltava: task.expected_qty - (task.picked_qty ?? 0) } })
     return { ok: true }
   }
 
@@ -635,6 +771,14 @@ export class FulfillmentService {
     const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
     const refs = await this.foRefs(orgId, foIds)
     const itemsByFo = await this.itemsByFo(orgId, foIds)
+    // M10 — mais urgente primeiro (prazo real da plataforma; sem prazo vai pro fim,
+    // empate mantém a ordem de chegada que veio do banco)
+    const prazo = (t: Record<string, unknown>) => {
+      const r = refs.get(t.fulfillment_order_id as string)
+      const d = (r?.platform_handling_deadline ?? r?.sla_deadline) as string | null | undefined
+      return d ? new Date(d).getTime() : Number.MAX_SAFE_INTEGER
+    }
+    tasks.sort((a, b) => prazo(a) - prazo(b))
     return tasks.filter((t) => isFoVisible(refs.get(t.fulfillment_order_id as string))).map((t) => ({
       ...t,
       order: refs.get(t.fulfillment_order_id as string) ?? null,
@@ -972,7 +1116,7 @@ export class FulfillmentService {
   async board(orgId: string, warehouseId?: string) {
     let q = supabaseAdmin
       .from('fulfillment_orders')
-      .select('id, reference, channel, status, items_count, sla_deadline, platform_handling_deadline, logistic_type, account_id, company_id, customer, created_at')
+      .select('id, reference, channel, status, items_count, sla_deadline, platform_handling_deadline, logistic_type, account_id, company_id, customer, created_at, block_reason')
       .eq('organization_id', orgId)
       .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
       .order('sla_deadline', { ascending: true, nullsFirst: false })
@@ -984,7 +1128,20 @@ export class FulfillmentService {
       id: string; reference: string | null; channel: string | null; status: string; items_count: number
       sla_deadline: string | null; platform_handling_deadline: string | null; logistic_type: string | null
       account_id: string | null; company_id: string | null; customer: { name?: string } | null; created_at: string
+      block_reason: string | null
     }>).filter((o) => !o.account_id || !inactive.ids.has(o.account_id))
+    // M2 — cancelados no marketplace DEPOIS de separados (48 h): itens a devolver à prateleira
+    let rq = supabaseAdmin
+      .from('fulfillment_orders')
+      .select('id, reference, channel, status, items_count, sla_deadline, platform_handling_deadline, logistic_type, account_id, company_id, customer, created_at, block_reason')
+      .eq('organization_id', orgId).eq('status', 'cancelled')
+      .ilike('block_reason', `%${DEVOLVER}%`)
+      .gte('updated_at', new Date(Date.now() - 48 * 3600_000).toISOString())
+      .limit(100)
+    if (warehouseId) rq = rq.eq('warehouse_id', warehouseId)
+    const { data: retData } = await rq
+    const returnRows = ((retData ?? []) as typeof orders).filter((o) => !o.account_id || !inactive.ids.has(o.account_id))
+    orders.push(...returnRows)
 
     // labels de conta/empresa (1 lookup cada)
     const accIds = [...new Set(orders.map((o) => o.account_id).filter((x): x is string => !!x))]
@@ -1004,11 +1161,12 @@ export class FulfillmentService {
     const soon = now + 2 * 3600_000
     const lanes: Record<'received' | 'picking' | 'packing' | 'awaiting_pickup', BoardCard[]> = { received: [], picking: [], packing: [], awaiting_pickup: [] }
     const blocked: BoardCard[] = []
+    const returnToShelf: BoardCard[] = []
     let late = 0, dueSoon = 0
     for (const o of orders) {
       const deadline = o.platform_handling_deadline ?? o.sla_deadline
       const dl = deadline ? new Date(deadline).getTime() : null
-      const urgency: BoardCard['urgency'] = dl == null ? 'none' : dl < now ? 'late' : dl < soon ? 'soon' : 'ok'
+      const urgency: BoardCard['urgency'] = o.status === 'cancelled' || dl == null ? 'none' : dl < now ? 'late' : dl < soon ? 'soon' : 'ok'
       if (urgency === 'late') late++; else if (urgency === 'soon') dueSoon++
       const card: BoardCard = {
         id: o.id,
@@ -1023,8 +1181,10 @@ export class FulfillmentService {
         logisticType: o.logistic_type,
         customerName: o.customer?.name ?? null,
         status: o.status,
+        blockReason: o.block_reason ?? null,
       }
-      if (o.status === 'blocked') blocked.push(card)
+      if (o.status === 'cancelled') returnToShelf.push(card)
+      else if (o.status === 'blocked') blocked.push(card)
       else if (o.status === 'received') lanes.received.push(card)
       else if (o.status === 'picking') lanes.picking.push(card)
       else if (o.status === 'packing') lanes.packing.push(card)
@@ -1033,12 +1193,14 @@ export class FulfillmentService {
     return {
       lanes,
       blocked,
+      returnToShelf,
       counts: {
         received: lanes.received.length,
         picking: lanes.picking.length,
         packing: lanes.packing.length,
         awaiting_pickup: lanes.awaiting_pickup.length,
         blocked: blocked.length,
+        returnToShelf: returnToShelf.length,
         late, dueSoon,
       },
       generatedAt: new Date().toISOString(),
@@ -1164,7 +1326,7 @@ export class FulfillmentService {
     const map = new Map<string, Record<string, unknown>>()
     if (foIds.length === 0) return map
     const { data } = await supabaseAdmin
-      .from('fulfillment_orders').select('id, reference, channel, source_type, customer, items_count, status, account_id, company_id, pick_profile')
+      .from('fulfillment_orders').select('id, reference, channel, source_type, customer, items_count, status, account_id, company_id, pick_profile, sla_deadline, platform_handling_deadline')
       .eq('organization_id', orgId).in('id', foIds)
     const orders = (data ?? []) as Array<Record<string, unknown>>
     // Rótulo de conta/empresa: sem isso a fila mostra só "mercadolivre" genérico e o
@@ -1418,6 +1580,21 @@ function decodeImage(input: string, mimeHint?: string): { buffer: Buffer; mime: 
   if (buffer.length > 8 * 1024 * 1024) throw new BadRequestException('Imagem muito grande (máx. 8MB).')
   const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
   return { buffer, mime, ext }
+}
+
+const MSG_FULL = 'Pedido Full: o Mercado Livre separa e envia do galpão dele — não entra na fila do CD.'
+/** Trecho do motivo que marca "cancelado depois de separado" (o painel lista por ele). */
+const DEVOLVER = 'devolver os itens à prateleira'
+
+/** Status de pedido de marketplace que encerram a venda (mesma regra da baixa de estoque). */
+function isClosedStatus(status: string | null | undefined): boolean {
+  return ['cancelled', 'canceled', 'refunded'].includes(String(status ?? '').toLowerCase())
+}
+
+/** Tipo logístico gravado no raw do pedido (ML: shipping.logistic_type). */
+function logisticTypeOf(raw: Record<string, unknown> | null | undefined): string | null {
+  const sh = (raw?.shipping ?? null) as { logistic_type?: unknown } | null
+  return typeof sh?.logistic_type === 'string' ? sh.logistic_type : null
 }
 
 /** Tarefa só aparece na fila se o pedido existe, não é de conta desativada e

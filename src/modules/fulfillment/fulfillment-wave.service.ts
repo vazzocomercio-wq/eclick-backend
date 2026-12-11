@@ -39,6 +39,7 @@ export class FulfillmentWaveService {
     const { data } = await supabaseAdmin
       .from('pick_tasks').select('fulfillment_order_id, sku, title, expected_qty, expected_barcode, status, location_code, location_seq')
       .eq('organization_id', orgId).in('fulfillment_order_id', foIds)
+      .neq('status', 'cancelled')   // pedido cancelado no meio da onda sai da coleta
     return (data ?? []) as Array<{ fulfillment_order_id: string; sku: string; title: string | null; expected_qty: number; expected_barcode: string | null; status: string; location_code: string | null; location_seq: number | null }>
   }
 
