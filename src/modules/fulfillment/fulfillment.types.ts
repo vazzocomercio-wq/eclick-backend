@@ -75,7 +75,9 @@ export interface FulfillmentSettings {
  *  • emissor_nf_ml (padrão 'mercadolivre'): quem emite a NF dos pedidos do ML.
  *    'mercadolivre' = emissor do próprio ML → o emissor do e-Click NÃO emite
  *    pedido ML (evita nota em duplicidade); a etiqueta lê a nota da API do ML.
- *  • test_mode: etiqueta ML simulada (nada vai ao ML) e trava fiscal desligada. */
+ *  • test_mode: etiqueta ML simulada (nada vai ao ML) e trava fiscal desligada.
+ *  • auto_ingest_since (ISO): virada da auto-ingestão — gravada ao ligar; pedido
+ *    pago antes dela não entra sozinho na fila. */
 export interface FluxoFiscal {
   testMode: boolean
   nfAntesDaEtiqueta: boolean

@@ -43,6 +43,13 @@ export class FulfillmentService {
   }
 
   async updateSettings(orgId: string, patch: Partial<FulfillmentSettings>): Promise<FulfillmentSettings> {
+    // Virada: ao LIGAR a auto-ingestão, grava a data de corte — pedido pago antes
+    // dela segue pelo processo antigo e não inunda a fila (reconciliação puxa 3 dias).
+    const atual = await this.getSettings(orgId)
+    if (patch.auto_ingest_enabled === true && !atual.auto_ingest_enabled) {
+      const virada = (patch.settings as { auto_ingest_since?: unknown } | undefined)?.auto_ingest_since
+      patch = { ...patch, settings: { ...(patch.settings ?? {}), auto_ingest_since: typeof virada === 'string' ? virada : new Date().toISOString() } }
+    }
     const row = {
       organization_id:              orgId,
       ai_damage_triage_enabled:     patch.ai_damage_triage_enabled,
@@ -59,7 +66,7 @@ export class FulfillmentService {
       // chaves extras (test_mode, nf_antes_da_etiqueta, emissor_nf_ml…) — MESCLA
       // com o que já existe: a tela manda só o que mudou
       settings: patch.settings && typeof patch.settings === 'object'
-        ? { ...((await this.getSettings(orgId)).settings ?? {}), ...patch.settings }
+        ? { ...(atual.settings ?? {}), ...patch.settings }
         : undefined,
       updated_at:                   new Date().toISOString(),
     }
@@ -348,11 +355,12 @@ export class FulfillmentService {
   async autoIngestStorefrontOrder(storefrontOrderId: string): Promise<void> {
     try {
       const { data: so } = await supabaseAdmin
-        .from('storefront_orders').select('organization_id').eq('id', storefrontOrderId).maybeSingle()
+        .from('storefront_orders').select('organization_id, created_at').eq('id', storefrontOrderId).maybeSingle()
       const orgId = (so as { organization_id: string } | null)?.organization_id
       if (!orgId) return
       const s = await this.getSettings(orgId)
       if (!s.auto_ingest_enabled || !s.auto_ingest_sources.includes('storefront')) return
+      if (antesDaVirada(s, (so as { created_at?: string | null }).created_at)) return
       const r = await this.seed(orgId, { source: 'storefront', orderId: storefrontOrderId, warehouseId: s.default_warehouse_id ?? undefined })
       this.logger.log(`[auto-ingest] storefront ${storefrontOrderId} → fo=${r.fulfillmentOrderId.slice(0, 8)} (created=${r.created})`)
     } catch (e) {
@@ -365,6 +373,15 @@ export class FulfillmentService {
     try {
       const s = await this.getSettings(orgId)
       if (!s.auto_ingest_enabled || !s.auto_ingest_sources.includes('marketplace')) return
+      // o webhook do ML dispara de novo a cada mudança do pedido — pedido antigo
+      // (pago antes da virada) não entra só porque mudou de status
+      const virada = viradaDe(s)
+      if (virada) {
+        const { data: o } = await supabaseAdmin
+          .from('orders').select('created_at').eq('organization_id', orgId).eq('external_order_id', externalOrderId)
+          .order('created_at', { ascending: true }).limit(1).maybeSingle()
+        if (antesDaVirada(s, (o as { created_at?: string | null } | null)?.created_at)) return
+      }
       const r = await this.seed(orgId, { source: 'marketplace', externalOrderId, warehouseId: s.default_warehouse_id ?? undefined })
       this.logger.log(`[auto-ingest] marketplace ${externalOrderId} → fo=${r.fulfillmentOrderId.slice(0, 8)} (created=${r.created})`)
     } catch (e) {
@@ -378,7 +395,9 @@ export class FulfillmentService {
   async reconcileOrg(orgId: string, sinceDays = 3): Promise<{ storefront: number; marketplace: number; skipped?: boolean }> {
     const s = await this.getSettings(orgId)
     if (!s.auto_ingest_enabled) return { storefront: 0, marketplace: 0, skipped: true }
-    const since = new Date(Date.now() - Math.min(Math.max(sinceDays, 1), 30) * 86400_000).toISOString()
+    const janela = new Date(Date.now() - Math.min(Math.max(sinceDays, 1), 30) * 86400_000)
+    const virada = viradaDe(s)
+    const since = (virada && virada > janela ? virada : janela).toISOString()
 
     const { data: existing } = await supabaseAdmin
       .from('fulfillment_orders').select('source_type, source_id')
@@ -1580,6 +1599,20 @@ function decodeImage(input: string, mimeHint?: string): { buffer: Buffer; mime: 
   if (buffer.length > 8 * 1024 * 1024) throw new BadRequestException('Imagem muito grande (máx. 8MB).')
   const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
   return { buffer, mime, ext }
+}
+
+/** Data de virada da auto-ingestão (settings.auto_ingest_since), se houver. */
+function viradaDe(s: Pick<FulfillmentSettings, 'settings'>): Date | null {
+  const v = (s.settings as { auto_ingest_since?: unknown } | null)?.auto_ingest_since
+  const d = typeof v === 'string' ? new Date(v) : null
+  return d && !Number.isNaN(d.getTime()) ? d : null
+}
+
+/** Pedido criado antes da virada? (sem data = deixa passar; seed é idempotente) */
+function antesDaVirada(s: Pick<FulfillmentSettings, 'settings'>, createdAt: string | null | undefined): boolean {
+  const v = viradaDe(s)
+  if (!v || !createdAt) return false
+  return new Date(createdAt).getTime() < v.getTime()
 }
 
 const MSG_FULL = 'Pedido Full: o Mercado Livre separa e envia do galpão dele — não entra na fila do CD.'
