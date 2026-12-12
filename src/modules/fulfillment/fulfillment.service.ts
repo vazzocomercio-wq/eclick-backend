@@ -725,9 +725,13 @@ export class FulfillmentService {
     const out = new Map<string, string>()
     const unicos = [...new Set(skus.filter(Boolean))]
     if (!unicos.length) return out
+    // Variação de cor do anúncio (ex.: VZ-21011012-60) às vezes não tem cadastro
+    // próprio — aí vale a foto do SKU base (VZ-21011012).
+    const base = (sku: string) => sku.replace(/-\d{1,3}$/, '')
+    const busca = [...new Set([...unicos, ...unicos.map(base)])]
     const { data, error } = await supabaseAdmin
       .from('products').select('sku, images, photo_urls')
-      .eq('organization_id', orgId).in('sku', unicos)
+      .eq('organization_id', orgId).in('sku', busca)
     if (error) { this.logger.warn(`[pick-queue] fotos de capa: ${error.message}`); return out }
     const primeira = (v: unknown): string | null => {
       if (!Array.isArray(v)) return null
@@ -737,10 +741,15 @@ export class FulfillmentService {
       }
       return null
     }
+    const achadas = new Map<string, string>()
     for (const r of (data ?? []) as Array<{ sku: string; images: unknown; photo_urls: unknown }>) {
-      if (out.has(r.sku)) continue
+      if (achadas.has(r.sku)) continue
       const u = primeira(r.images) ?? primeira(r.photo_urls)
-      if (u) out.set(r.sku, u)
+      if (u) achadas.set(r.sku, u)
+    }
+    for (const sku of unicos) {
+      const u = achadas.get(sku) ?? achadas.get(base(sku))
+      if (u) out.set(sku, u)
     }
     return out
   }
