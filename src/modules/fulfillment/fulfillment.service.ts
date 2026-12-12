@@ -719,6 +719,41 @@ export class FulfillmentService {
       .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
   }
 
+  /** Itens de cada pedido + apelido do comprador, pro card do painel.
+   *  Best-effort e em lotes (o painel pode ter centenas de pedidos). */
+  private async boardDetalhes(orgId: string, orders: Array<{ id: string; source_type?: string | null; source_id?: string | null }>) {
+    const itensPorFo = new Map<string, Array<{ sku: string; title: string | null; qty: number; image_url: string | null }>>()
+    const apelidos = new Map<string, string>()
+    const lotes = <T,>(arr: T[], n = 150) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n))
+    try {
+      const tasks: Array<{ fulfillment_order_id: string; sku: string; title: string | null; expected_qty: number }> = []
+      for (const ids of lotes(orders.map((o) => o.id))) {
+        const { data } = await supabaseAdmin.from('pick_tasks')
+          .select('fulfillment_order_id, sku, title, expected_qty, location_seq')
+          .eq('organization_id', orgId).in('fulfillment_order_id', ids).neq('status', 'cancelled')
+          .order('location_seq', { ascending: true, nullsFirst: false })
+        tasks.push(...((data ?? []) as typeof tasks))
+      }
+      const fotos = await this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku))
+      for (const t of tasks) {
+        const arr = itensPorFo.get(t.fulfillment_order_id) ?? []
+        arr.push({ sku: t.sku, title: t.title, qty: t.expected_qty, image_url: fotos.get(t.sku) ?? null })
+        itensPorFo.set(t.fulfillment_order_id, arr)
+      }
+      const srcIds = [...new Set(orders.filter((o) => o.source_type === 'marketplace' && o.source_id).map((o) => o.source_id as string))]
+      for (const ids of lotes(srcIds)) {
+        const { data } = await supabaseAdmin.from('orders').select('external_order_id, buyer_username')
+          .eq('organization_id', orgId).in('external_order_id', ids).not('buyer_username', 'is', null)
+        for (const r of (data ?? []) as Array<{ external_order_id: string; buyer_username: string }>) {
+          if (!apelidos.has(r.external_order_id)) apelidos.set(r.external_order_id, r.buyer_username)
+        }
+      }
+    } catch (e) {
+      this.logger.warn(`[board] detalhes dos cards: ${(e as Error).message}`)
+    }
+    return { itensPorFo, apelidos }
+  }
+
   /** Foto de capa (1ª imagem do cadastro) de cada SKU — pra identificação visual na bipagem.
    *  Best-effort: se falhar, a fila sai sem foto em vez de quebrar. */
   private async fotosCapaPorSku(orgId: string, skus: string[]): Promise<Map<string, string>> {
@@ -1173,7 +1208,7 @@ export class FulfillmentService {
   async board(orgId: string, warehouseId?: string) {
     let q = supabaseAdmin
       .from('fulfillment_orders')
-      .select('id, reference, channel, status, items_count, sla_deadline, platform_handling_deadline, logistic_type, account_id, company_id, customer, created_at, block_reason')
+      .select('id, reference, channel, status, items_count, sla_deadline, platform_handling_deadline, logistic_type, account_id, company_id, customer, created_at, block_reason, source_type, source_id')
       .eq('organization_id', orgId)
       .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
       .order('sla_deadline', { ascending: true, nullsFirst: false })
@@ -1185,7 +1220,7 @@ export class FulfillmentService {
       id: string; reference: string | null; channel: string | null; status: string; items_count: number
       sla_deadline: string | null; platform_handling_deadline: string | null; logistic_type: string | null
       account_id: string | null; company_id: string | null; customer: { name?: string } | null; created_at: string
-      block_reason: string | null
+      block_reason: string | null; source_type?: string | null; source_id?: string | null
     }>).filter((o) => !o.account_id || !inactive.ids.has(o.account_id))
     // M2 — cancelados no marketplace DEPOIS de separados (48 h): itens a devolver à prateleira
     let rq = supabaseAdmin
@@ -1214,6 +1249,9 @@ export class FulfillmentService {
       for (const r of (c ?? []) as Array<{ id: string; name: string }>) compMap.set(r.id, r.name)
     }
 
+    // Itens (SKU/nome/qtd/foto) e apelido do comprador — o card do painel/TV mostra
+    const { itensPorFo, apelidos } = await this.boardDetalhes(orgId, orders)
+
     const now = Date.now()
     const soon = now + 2 * 3600_000
     const lanes: Record<'received' | 'picking' | 'packing' | 'awaiting_pickup', BoardCard[]> = { received: [], picking: [], packing: [], awaiting_pickup: [] }
@@ -1237,6 +1275,8 @@ export class FulfillmentService {
         urgency,
         logisticType: o.logistic_type,
         customerName: o.customer?.name ?? null,
+        customerNickname: o.source_type === 'marketplace' && o.source_id ? apelidos.get(o.source_id) ?? null : null,
+        items: itensPorFo.get(o.id) ?? [],
         status: o.status,
         blockReason: o.block_reason ?? null,
       }
