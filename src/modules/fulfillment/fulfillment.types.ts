@@ -33,6 +33,10 @@ export interface BoardCard {
   urgency:      'ok' | 'soon' | 'late' | 'none'
   logisticType: string | null
   customerName: string | null
+  /** apelido do comprador no marketplace (ex.: VALCAJUEIRO) */
+  customerNickname?: string | null
+  /** itens do pedido (SKU, nome, qtd, foto de capa) — painel/TV */
+  items?: Array<{ sku: string; title: string | null; qty: number; image_url: string | null }>
   status:       string
   blockReason?: string | null
 }
