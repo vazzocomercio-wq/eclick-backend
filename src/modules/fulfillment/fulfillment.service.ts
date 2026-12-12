@@ -710,10 +710,39 @@ export class FulfillmentService {
     const s = await this.getSettings(orgId)
     if (s.ai_smart_queue_enabled) tasks = smartSortPickTasks(tasks)
     const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
-    const refs = await this.foRefs(orgId, foIds)
+    const [refs, fotos] = await Promise.all([
+      this.foRefs(orgId, foIds),
+      this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku as string)),
+    ])
     return tasks
       .filter((t) => isFoVisible(refs.get(t.fulfillment_order_id as string)))
-      .map((t) => ({ ...t, order: refs.get(t.fulfillment_order_id as string) ?? null }))
+      .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
+  }
+
+  /** Foto de capa (1ª imagem do cadastro) de cada SKU — pra identificação visual na bipagem.
+   *  Best-effort: se falhar, a fila sai sem foto em vez de quebrar. */
+  private async fotosCapaPorSku(orgId: string, skus: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>()
+    const unicos = [...new Set(skus.filter(Boolean))]
+    if (!unicos.length) return out
+    const { data, error } = await supabaseAdmin
+      .from('products').select('sku, images, photo_urls')
+      .eq('organization_id', orgId).in('sku', unicos)
+    if (error) { this.logger.warn(`[pick-queue] fotos de capa: ${error.message}`); return out }
+    const primeira = (v: unknown): string | null => {
+      if (!Array.isArray(v)) return null
+      for (const x of v) {
+        const u = typeof x === 'string' ? x : (x && typeof x === 'object' ? ((x as Record<string, unknown>).url ?? (x as Record<string, unknown>).secure_url) : null)
+        if (typeof u === 'string' && /^https?:\/\//.test(u)) return u
+      }
+      return null
+    }
+    for (const r of (data ?? []) as Array<{ sku: string; images: unknown; photo_urls: unknown }>) {
+      if (out.has(r.sku)) continue
+      const u = primeira(r.images) ?? primeira(r.photo_urls)
+      if (u) out.set(r.sku, u)
+    }
+    return out
   }
 
   /** Bipagem do item: aceita SKU, EAN ou QR. Mismatch é bloqueado e logado. */
