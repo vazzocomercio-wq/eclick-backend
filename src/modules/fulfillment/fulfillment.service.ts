@@ -1809,7 +1809,7 @@ export class FulfillmentService {
     const map = new Map<string, Record<string, unknown>>()
     if (foIds.length === 0) return map
     const { data } = await supabaseAdmin
-      .from('fulfillment_orders').select('id, reference, channel, source_type, source_id, customer, items_count, status, account_id, company_id, pick_profile, sla_deadline, platform_handling_deadline')
+      .from('fulfillment_orders').select('id, reference, channel, source_type, source_id, customer, items_count, status, account_id, company_id, pick_profile, sla_deadline, platform_handling_deadline, shipment_id')
       .eq('organization_id', orgId).in('id', foIds)
     const orders = (data ?? []) as Array<Record<string, unknown>>
     // apelido do comprador (marketplace) — aparece na fila e na lista impressa
