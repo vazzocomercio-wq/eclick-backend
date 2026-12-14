@@ -477,14 +477,14 @@ export class FulfillmentService {
   /** Varredura (cron 30 min): pedido ML aberto no CD que o ML (AO VIVO) já mostra
    *  como entregue na agência / coletado / enviado / entregue → foi despachado
    *  por fora: sai da fila do CD como 'shipped' (não é cancelamento). */
-  async sweepDespachadosForaDoCd(orgId: string): Promise<{ fechados: number }> {
+  async sweepDespachadosForaDoCd(orgId: string): Promise<{ fechados: number; prazos: number }> {
     const { data } = await supabaseAdmin
-      .from('fulfillment_orders').select('id, source_id')
+      .from('fulfillment_orders').select('id, source_id, platform_handling_deadline')
       .eq('organization_id', orgId).eq('source_type', 'marketplace')
       .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
       .not('source_id', 'is', null).limit(1000)
-    const fos = (data ?? []) as Array<{ id: string; source_id: string }>
-    if (!fos.length) return { fechados: 0 }
+    const fos = (data ?? []) as Array<{ id: string; source_id: string; platform_handling_deadline: string | null }>
+    if (!fos.length) return { fechados: 0, prazos: 0 }
     // envio (shipping_id) e conta (seller_id) de cada pedido — só ML tem shipping_id
     const envioDe = new Map<string, { seller: number; ship: string }>()
     const ids = [...new Set(fos.map((f) => f.source_id))]
@@ -503,10 +503,23 @@ export class FulfillmentService {
       try { for (const [k, v] of await this.labels.mlShipments(orgId, seller, [...new Set(ships)])) situacao.set(k, v) }
       catch (e) { this.logger.warn(`[sweep-despachados] conta ${seller}: ${(e as Error).message}`) }
     }
-    let fechados = 0
+    let fechados = 0, prazos = 0
     for (const fo of fos) {
       const e = envioDe.get(fo.source_id); if (!e) continue
-      const s = situacao.get(e.ship); if (!s || !jaSaiuDoVendedor(s)) continue
+      const s = situacao.get(e.ship); if (!s) continue
+      if (!jaSaiuDoVendedor(s)) {
+        // ainda com a gente: o ML pode ter ADIADO (ou antecipado) o despacho → atualiza o prazo
+        const novo = s.handlingDeadline
+        const atual = fo.platform_handling_deadline
+        if (novo && (!atual || Math.abs(new Date(novo).getTime() - new Date(atual).getTime()) > 60_000)) {
+          await supabaseAdmin.from('fulfillment_orders').update({ platform_handling_deadline: novo, sla_deadline: novo })
+            .eq('id', fo.id).eq('organization_id', orgId)
+          await supabaseAdmin.from('pick_tasks').update({ sla_deadline: novo })
+            .eq('fulfillment_order_id', fo.id).eq('organization_id', orgId).in('status', ['pending', 'in_progress', 'blocked'])
+          prazos++
+        }
+        continue
+      }
       const motivo = `Despachado fora do CD (ML: ${s.status}${s.substatus ? '/' + s.substatus : ''})`
       await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped', block_reason: motivo })
         .eq('id', fo.id).eq('organization_id', orgId).not('status', 'in', '(shipped,cancelled)')
@@ -516,8 +529,8 @@ export class FulfillmentService {
         .eq('fulfillment_order_id', fo.id).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress', 'packed', 'blocked'])
       fechados++
     }
-    if (fechados) this.logger.log(`[sweep-despachados] org=${orgId.slice(0, 8)} fechados=${fechados}`)
-    return { fechados }
+    if (fechados || prazos) this.logger.log(`[sweep-despachados] org=${orgId.slice(0, 8)} fechados=${fechados} prazos_atualizados=${prazos}`)
+    return { fechados, prazos }
   }
 
   /** UMA VEZ por org (marca settings.pre_virada_importada_em): traz pro CD os pedidos
