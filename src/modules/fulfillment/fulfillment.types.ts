@@ -36,7 +36,7 @@ export interface BoardCard {
   /** apelido do comprador no marketplace (ex.: VALCAJUEIRO) */
   customerNickname?: string | null
   /** itens do pedido (SKU, nome, qtd, foto de capa) — painel/TV */
-  items?: Array<{ sku: string; title: string | null; qty: number; image_url: string | null }>
+  items?: Array<{ sku: string; title: string | null; qty: number; image_url: string | null; components?: Array<{ sku: string; name: string | null; qty: number; image_url: string | null }> | null }>
   status:       string
   blockReason?: string | null
 }

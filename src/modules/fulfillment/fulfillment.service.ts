@@ -819,13 +819,14 @@ export class FulfillmentService {
     const s = await this.getSettings(orgId)
     if (s.ai_smart_queue_enabled) tasks = smartSortPickTasks(tasks)
     const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
-    const [refs, fotos] = await Promise.all([
+    const [refs, fotos, kits] = await Promise.all([
       this.foRefs(orgId, foIds),
       this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku as string)),
+      this.componentesDosKits(orgId, tasks.map((t) => t.sku as string)),
     ])
     return tasks
       .filter((t) => isFoVisible(refs.get(t.fulfillment_order_id as string)))
-      .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
+      .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, components: kits.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
   }
 
   /** Pedidos FULL do Mercado Livre (logística 'fulfillment') — só ACOMPANHAMENTO.
@@ -866,7 +867,7 @@ export class FulfillmentService {
   /** Itens de cada pedido + apelido do comprador, pro card do painel.
    *  Best-effort e em lotes (o painel pode ter centenas de pedidos). */
   private async boardDetalhes(orgId: string, orders: Array<{ id: string; source_type?: string | null; source_id?: string | null }>, soApelido?: Array<{ id: string; source_type?: string | null; source_id?: string | null }>) {
-    const itensPorFo = new Map<string, Array<{ sku: string; title: string | null; qty: number; image_url: string | null }>>()
+    const itensPorFo = new Map<string, Array<{ sku: string; title: string | null; qty: number; image_url: string | null; components: KitComponente[] | null }>>()
     const apelidos = new Map<string, string>()
     const lotes = <T,>(arr: T[], n = 150) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n))
     try {
@@ -878,10 +879,12 @@ export class FulfillmentService {
           .order('location_seq', { ascending: true, nullsFirst: false })
         tasks.push(...((data ?? []) as typeof tasks))
       }
-      const fotos = tasks.length ? await this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku)) : new Map<string, string>()
+      const [fotos, kits] = tasks.length
+        ? await Promise.all([this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku)), this.componentesDosKits(orgId, tasks.map((t) => t.sku))])
+        : [new Map<string, string>(), new Map<string, KitComponente[]>()]
       for (const t of tasks) {
         const arr = itensPorFo.get(t.fulfillment_order_id) ?? []
-        arr.push({ sku: t.sku, title: t.title, qty: t.expected_qty, image_url: fotos.get(t.sku) ?? null })
+        arr.push({ sku: t.sku, title: t.title, qty: t.expected_qty, image_url: fotos.get(t.sku) ?? null, components: kits.get(t.sku) ?? null })
         itensPorFo.set(t.fulfillment_order_id, arr)
       }
       const srcIds = [...new Set((soApelido ?? orders).filter((o) => o.source_type === 'marketplace' && o.source_id).map((o) => o.source_id as string))]
@@ -900,6 +903,41 @@ export class FulfillmentService {
 
   /** Foto de capa (1ª imagem do cadastro) de cada SKU — pra identificação visual na bipagem.
    *  Best-effort: se falhar, a fila sai sem foto em vez de quebrar. */
+  /** Composição do KIT (product_components): o que pegar na prateleira quando o
+   *  kit é separado avulso. `qty` = por 1 kit. Variação sem cadastro (-60) cai no
+   *  SKU base. Best-effort: erro → mapa vazio (a fila não pode cair por isso). */
+  private async componentesDosKits(orgId: string, skus: string[]): Promise<Map<string, KitComponente[]>> {
+    const out = new Map<string, KitComponente[]>()
+    const unicos = [...new Set(skus.filter(Boolean))]
+    if (!unicos.length) return out
+    const base = (sku: string) => sku.replace(/-\d{1,3}$/, '')
+    try {
+      const { data: prods } = await supabaseAdmin.from('products').select('id, sku')
+        .eq('organization_id', orgId).in('sku', [...new Set([...unicos, ...unicos.map(base)])])
+      const idDe = new Map<string, string>()
+      for (const p of (prods ?? []) as Array<{ id: string; sku: string }>) if (!idDe.has(p.sku)) idDe.set(p.sku, p.id)
+      const kitIds = [...new Set(unicos.map((s) => idDe.get(s) ?? idDe.get(base(s))).filter((x): x is string => !!x))]
+      if (!kitIds.length) return out
+      const { data: comps, error } = await supabaseAdmin.from('product_components')
+        .select('kit_product_id, quantity, component:component_product_id(sku, name)')
+        .eq('organization_id', orgId).in('kit_product_id', kitIds)
+      if (error) { this.logger.warn(`[kits] componentes: ${error.message}`); return out }
+      const porKit = new Map<string, Array<{ sku: string; name: string | null; qty: number }>>()
+      for (const c of (comps ?? []) as unknown as Array<{ kit_product_id: string; quantity: number; component: { sku: string; name: string | null } | null }>) {
+        if (!c.component?.sku) continue
+        porKit.set(c.kit_product_id, [...(porKit.get(c.kit_product_id) ?? []), { sku: c.component.sku, name: c.component.name, qty: Number(c.quantity) }])
+      }
+      if (!porKit.size) return out
+      const fotos = await this.fotosCapaPorSku(orgId, [...porKit.values()].flat().map((c) => c.sku))
+      for (const s of unicos) {
+        const id = idDe.get(s) ?? idDe.get(base(s))
+        const lista = id ? porKit.get(id) : undefined
+        if (lista?.length) out.set(s, lista.map((c) => ({ ...c, image_url: fotos.get(c.sku) ?? null })).sort((a, b) => a.sku.localeCompare(b.sku)))
+      }
+    } catch (e) { this.logger.warn(`[kits] componentes: ${(e as Error).message}`) }
+    return out
+  }
+
   private async fotosCapaPorSku(orgId: string, skus: string[]): Promise<Map<string, string>> {
     const out = new Map<string, string>()
     const unicos = [...new Set(skus.filter(Boolean))]
@@ -1840,6 +1878,9 @@ function aindaParaDespachar(s: MlShipmentStatus): boolean {
   if (s.status === 'pending') return true
   return s.status === 'ready_to_ship' && !SAIU_SUBSTATUS.includes(s.substatus ?? '')
 }
+
+/** Item que compõe um kit (por 1 kit). */
+export interface KitComponente { sku: string; name: string | null; qty: number; image_url: string | null }
 
 function viradaDe(s: Pick<FulfillmentSettings, 'settings'>): Date | null {
   const v = (s.settings as { auto_ingest_since?: unknown } | null)?.auto_ingest_since
