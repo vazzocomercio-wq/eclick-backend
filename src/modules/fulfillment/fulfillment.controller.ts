@@ -459,6 +459,12 @@ export class FulfillmentController {
     return this.svc.reportDamage(this.org(u), u.id, body)
   }
 
+  /** NF-e do pedido ML pelo emissor do ML: pede (se faltar) e devolve a situação. */
+  @Post('orders/:id/nf-ml')
+  notaMl(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {
+    return this.svc.notaMlDoPedido(this.org(u), u.id, id)
+  }
+
   // ── Etiqueta ─────────────────────────────────────────────────────────
   @Post('shipment-labels/print')
   printLabel(@ReqUser() u: ReqUserPayload, @Body() body: { fulfillmentOrderId: string }) {
