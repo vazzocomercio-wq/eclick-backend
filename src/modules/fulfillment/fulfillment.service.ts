@@ -719,6 +719,41 @@ export class FulfillmentService {
       .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
   }
 
+  /** Pedidos FULL do Mercado Livre (logística 'fulfillment') — só ACOMPANHAMENTO.
+   *  Não entram na fila do CD (o ML separa e despacha do galpão dele). */
+  async fullOrders(orgId: string, days = 30) {
+    const desde = new Date(Date.now() - Math.min(Math.max(days || 30, 1), 90) * 86400_000).toISOString()
+    const { data, error } = await supabaseAdmin.from('orders')
+      .select('external_order_id, buyer_name, buyer_username, sku, product_title, quantity, sale_price, shipping_status, status, sold_at, shipped_at, pack_id:raw_data->>pack_id')
+      .eq('organization_id', orgId).gte('sold_at', desde)
+      .eq('raw_data->shipping->>logistic_type', 'fulfillment')
+      .order('sold_at', { ascending: false }).limit(1000)
+    if (error) throw new BadRequestException(`Não foi possível ler os pedidos Full: ${error.message}`)
+    type Linha = { external_order_id: string; buyer_name: string | null; buyer_username: string | null; sku: string | null; product_title: string | null; quantity: number | null; sale_price: number | null; shipping_status: string | null; status: string | null; sold_at: string; shipped_at: string | null; pack_id: string | null }
+    const linhas = (data ?? []) as Linha[]
+    const fotos = await this.fotosCapaPorSku(orgId, linhas.map((l) => l.sku ?? '').filter(Boolean))
+    // etapa no Full: no CD do ML (aguardando envio) → enviado → entregue / cancelado
+    const etapa = (l: Linha): 'no_cd_ml' | 'enviado' | 'entregue' | 'cancelado' => {
+      const st = (l.shipping_status ?? l.status ?? '').toLowerCase()
+      if (st.includes('cancel') || (l.status ?? '').toLowerCase().includes('cancel')) return 'cancelado'
+      if (st === 'delivered') return 'entregue'
+      if (st === 'shipped' || st === 'not_delivered') return 'enviado'
+      return 'no_cd_ml'
+    }
+    const map = new Map<string, { id: string; packId: string | null; buyer: string | null; nickname: string | null; etapa: ReturnType<typeof etapa>; soldAt: string; shippedAt: string | null; total: number; items: Array<{ sku: string | null; title: string | null; qty: number; image_url: string | null }> }>()
+    for (const l of linhas) {
+      const key = l.pack_id || l.external_order_id
+      const o = map.get(key) ?? { id: key, packId: l.pack_id, buyer: l.buyer_name, nickname: l.buyer_username, etapa: etapa(l), soldAt: l.sold_at, shippedAt: l.shipped_at, total: 0, items: [] }
+      o.total += Number(l.sale_price ?? 0) * Number(l.quantity ?? 1)
+      o.items.push({ sku: l.sku, title: l.product_title, qty: Number(l.quantity ?? 1), image_url: l.sku ? fotos.get(l.sku) ?? null : null })
+      map.set(key, o)
+    }
+    const orders = [...map.values()]
+    const counts = { no_cd_ml: 0, enviado: 0, entregue: 0, cancelado: 0 }
+    for (const o of orders) counts[o.etapa]++
+    return { days, counts, orders, generatedAt: new Date().toISOString() }
+  }
+
   /** Itens de cada pedido + apelido do comprador, pro card do painel.
    *  Best-effort e em lotes (o painel pode ter centenas de pedidos). */
   private async boardDetalhes(orgId: string, orders: Array<{ id: string; source_type?: string | null; source_id?: string | null }>, soApelido?: Array<{ id: string; source_type?: string | null; source_id?: string | null }>) {

@@ -73,6 +73,12 @@ export class FulfillmentController {
     return this.svc.dashboard(this.org(u), warehouseId)
   }
 
+  // Full (Mercado Livre): só acompanhamento — o ML separa e envia do galpão dele
+  @Get('full')
+  full(@ReqUser() u: ReqUserPayload, @Query('days') days?: string) {
+    return this.svc.fullOrders(this.org(u), days ? Number(days) : 30)
+  }
+
   // Painel tempo real "McDonald's" (Onda B)
   @Get('board')
   board(@ReqUser() u: ReqUserPayload, @Query('warehouse_id') warehouseId?: string) {
