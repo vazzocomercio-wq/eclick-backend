@@ -466,6 +466,21 @@ export class FulfillmentController {
     return this.svc.reportDamage(this.org(u), u.id, body)
   }
 
+  // ── Saída / expedição (conferência de pacotes + romaneio) ─────────────
+  @Get('saida')
+  saida(@ReqUser() u: ReqUserPayload, @Query('warehouse_id') warehouseId?: string) {
+    return this.svc.saidaQueue(this.org(u), warehouseId)
+  }
+  @Post('saida/confirmar')
+  confirmarSaida(@ReqUser() u: ReqUserPayload, @Body() body: { foIds: string[]; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
+    if (!Array.isArray(body?.foIds)) throw new BadRequestException('Envie foIds[].')
+    return this.svc.confirmarSaida(this.org(u), u.id, body)
+  }
+  @Get('saida/romaneios')
+  romaneios(@ReqUser() u: ReqUserPayload, @Query('limit') limit?: string) {
+    return this.svc.romaneios(this.org(u), limit ? Number(limit) : 20)
+  }
+
   /** NF-e do pedido ML pelo emissor do ML: pede (se faltar) e devolve a situação. */
   @Post('orders/:id/nf-ml')
   notaMl(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {

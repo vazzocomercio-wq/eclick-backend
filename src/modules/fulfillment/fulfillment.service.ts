@@ -1563,6 +1563,113 @@ export class FulfillmentService {
   }
 
   // ════════════════════════════════════════════════════════════════════
+  // SAÍDA / EXPEDIÇÃO — último passo: bipa a etiqueta de cada pacote pronto
+  // ('packed'), confere a quantidade e confirma a saída do lote (romaneio).
+  // ════════════════════════════════════════════════════════════════════
+
+  /** Pacotes prontos pra sair (etiquetados na bipagem ou conferidos) + códigos
+   *  que identificam cada um na leitura (rastreio, envio ML, pedido). */
+  async saidaQueue(orgId: string, warehouseId?: string) {
+    let q = supabaseAdmin.from('fulfillment_orders')
+      .select('id, reference, source_id, channel, logistic_type, shipment_id, account_id, customer, items_count, platform_handling_deadline, sla_deadline, updated_at')
+      .eq('organization_id', orgId).eq('status', 'packed')
+      .order('updated_at', { ascending: true }).limit(500)
+    if (warehouseId) q = q.eq('warehouse_id', warehouseId)
+    const { data } = await q
+    const fos = (data ?? []) as Array<{
+      id: string; reference: string | null; source_id: string | null; channel: string | null; logistic_type: string | null
+      shipment_id: string | null; account_id: string | null; customer: { name?: string } | null; items_count: number | null
+      platform_handling_deadline: string | null; sla_deadline: string | null; updated_at: string
+    }>
+    const ids = fos.map((f) => f.id)
+    const etiqueta = new Map<string, { tracking: string | null; printedAt: string | null }>()
+    const contas = new Map<string, string | null>()
+    if (ids.length) {
+      const { data: ls } = await supabaseAdmin.from('shipment_labels').select('fulfillment_order_id, tracking_code, printed_at')
+        .eq('organization_id', orgId).in('fulfillment_order_id', ids).order('printed_at', { ascending: false })
+      for (const l of (ls ?? []) as Array<{ fulfillment_order_id: string; tracking_code: string | null; printed_at: string | null }>) {
+        if (!etiqueta.has(l.fulfillment_order_id)) etiqueta.set(l.fulfillment_order_id, { tracking: l.tracking_code, printedAt: l.printed_at })
+      }
+      const accIds = [...new Set(fos.map((f) => f.account_id).filter((x): x is string => !!x))]
+      if (accIds.length) {
+        const { data: as } = await supabaseAdmin.from('fulfillment_accounts').select('id, label').eq('organization_id', orgId).in('id', accIds)
+        for (const a of (as ?? []) as Array<{ id: string; label: string | null }>) contas.set(a.id, a.label)
+      }
+    }
+    // envio ML: o shipment_id costuma vir do pedido de origem quando o FO não tem
+    const semEnvio = fos.filter((f) => !f.shipment_id && f.source_id).map((f) => f.source_id as string)
+    const envioDoPedido = new Map<string, string>()
+    for (let i = 0; i < semEnvio.length; i += 150) {
+      const { data: os } = await supabaseAdmin.from('orders').select('external_order_id, shipping_id')
+        .eq('organization_id', orgId).in('external_order_id', semEnvio.slice(i, i + 150)).not('shipping_id', 'is', null)
+      for (const o of (os ?? []) as Array<{ external_order_id: string; shipping_id: string | number }>) envioDoPedido.set(String(o.external_order_id), String(o.shipping_id))
+    }
+    const pacotes = fos.map((f) => {
+      const et = etiqueta.get(f.id)
+      const envio = f.shipment_id ?? (f.source_id ? envioDoPedido.get(f.source_id) ?? null : null)
+      return {
+        id: f.id, reference: f.reference ?? f.id.slice(0, 8), channel: f.channel, logisticType: f.logistic_type,
+        account: f.account_id ? contas.get(f.account_id) ?? null : null,
+        customerName: f.customer?.name ?? null, itemsCount: f.items_count ?? 0,
+        deadline: f.platform_handling_deadline ?? f.sla_deadline,
+        tracking: et?.tracking ?? null, labelPrintedAt: et?.printedAt ?? null, shipmentId: envio,
+        // tudo que pode estar no código de barras / QR da etiqueta
+        codes: [...new Set([f.reference, f.source_id, envio, et?.tracking].filter((x): x is string => !!x).map((x) => String(x).trim().toUpperCase()))],
+      }
+    })
+    return { pacotes, total: pacotes.length, generatedAt: new Date().toISOString() }
+  }
+
+  /** Confirma a saída do lote: grava o romaneio e marca os pedidos como expedidos. */
+  async confirmarSaida(orgId: string, userId: string, input: { foIds: string[]; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
+    const ids = [...new Set((input.foIds ?? []).filter((x) => typeof x === 'string' && x))].slice(0, 500)
+    if (!ids.length) throw new BadRequestException('Nenhum pacote conferido.')
+    const { data } = await supabaseAdmin.from('fulfillment_orders').select('id, warehouse_id')
+      .eq('organization_id', orgId).in('id', ids).eq('status', 'packed')
+    const ok = (data ?? []) as Array<{ id: string; warehouse_id: string }>
+    if (!ok.length) throw new BadRequestException('Nenhum destes pacotes está pronto pra sair (já expedido ou fora da fila).')
+    for (const wh of [...new Set(ok.map((r) => r.warehouse_id))]) await this.assertCan(orgId, userId, wh, 'pack')
+    const okIds = ok.map((r) => r.id)
+    const { data: rom, error } = await supabaseAdmin.from('fulfillment_dispatches').insert({
+      organization_id: orgId, warehouse_id: input.warehouseId ?? ok[0].warehouse_id ?? null, created_by: userId,
+      destino: input.destino?.trim() || null, notes: input.notes?.trim() || null,
+      packages: okIds.length, expected: Math.max(input.expected ?? okIds.length, okIds.length), fo_ids: okIds,
+    }).select('id, created_at').maybeSingle()
+    if (error) throw new BadRequestException(`Erro ao gravar o romaneio: ${error.message}`)
+    const agora = new Date().toISOString()
+    await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).eq('organization_id', orgId).in('id', okIds).eq('status', 'packed')
+    await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: agora }).eq('organization_id', orgId).in('fulfillment_order_id', okIds).in('status', ['packed', 'ready_to_pack', 'in_progress'])
+    const r = rom as { id: string; created_at: string } | null
+    this.logger.log(`[saida] org=${orgId.slice(0, 8)} romaneio=${r?.id.slice(0, 8)} pacotes=${okIds.length}/${input.expected ?? okIds.length}`)
+    return { ok: true, romaneioId: r?.id ?? null, createdAt: r?.created_at ?? agora, pacotes: okIds.length, ignorados: ids.length - okIds.length }
+  }
+
+  /** Romaneios recentes (histórico + reimpressão). */
+  async romaneios(orgId: string, limit = 20) {
+    const { data } = await supabaseAdmin.from('fulfillment_dispatches')
+      .select('id, created_at, created_by, destino, notes, packages, expected, fo_ids')
+      .eq('organization_id', orgId).order('created_at', { ascending: false }).limit(Math.min(Math.max(limit, 1), 100))
+    const rows = (data ?? []) as Array<{ id: string; created_at: string; created_by: string | null; destino: string | null; notes: string | null; packages: number; expected: number; fo_ids: string[] }>
+    const foIds = [...new Set(rows.flatMap((r) => r.fo_ids))]
+    const fo = new Map<string, { reference: string | null; customer: string | null; logistic_type: string | null }>()
+    for (let i = 0; i < foIds.length; i += 150) {
+      const { data: fs } = await supabaseAdmin.from('fulfillment_orders').select('id, reference, customer, logistic_type')
+        .eq('organization_id', orgId).in('id', foIds.slice(i, i + 150))
+      for (const f of (fs ?? []) as Array<{ id: string; reference: string | null; customer: { name?: string } | null; logistic_type: string | null }>) fo.set(f.id, { reference: f.reference, customer: f.customer?.name ?? null, logistic_type: f.logistic_type })
+    }
+    const tracks = new Map<string, string>()
+    for (let i = 0; i < foIds.length; i += 150) {
+      const { data: ls } = await supabaseAdmin.from('shipment_labels').select('fulfillment_order_id, tracking_code')
+        .eq('organization_id', orgId).in('fulfillment_order_id', foIds.slice(i, i + 150)).not('tracking_code', 'is', null)
+      for (const l of (ls ?? []) as Array<{ fulfillment_order_id: string; tracking_code: string }>) tracks.set(l.fulfillment_order_id, l.tracking_code)
+    }
+    return rows.map((r) => ({
+      ...r,
+      pedidos: r.fo_ids.map((id) => ({ id, reference: fo.get(id)?.reference ?? id.slice(0, 8), customer: fo.get(id)?.customer ?? null, logisticType: fo.get(id)?.logistic_type ?? null, tracking: tracks.get(id) ?? null })),
+    }))
+  }
+
+  // ════════════════════════════════════════════════════════════════════
   // AGUARDANDO COLETA (Onda C) — staging organizado por empresa → conta
   //  Pedidos embalados (packed) + etiquetados recentes (shipped) prontos pra
   //  o transportador buscar, agrupados por EMPRESA (CNPJ) → CONTA (plataforma).
