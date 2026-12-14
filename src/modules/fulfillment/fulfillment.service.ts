@@ -804,7 +804,7 @@ export class FulfillmentService {
   async pickQueue(orgId: string, warehouseId?: string) {
     let q = supabaseAdmin
       .from('pick_tasks')
-      .select('id, fulfillment_order_id, sku, title, expected_qty, picked_qty, expected_barcode, status, priority, sla_deadline, warehouse_id, location_id, location_code, location_seq')
+      .select('id, fulfillment_order_id, sku, title, expected_qty, picked_qty, expected_barcode, status, priority, sla_deadline, warehouse_id, location_id, location_code, location_seq, staged_at')
       .eq('organization_id', orgId)
       .in('status', ['pending', 'in_progress'])
       .order('priority', { ascending: true })
@@ -1004,6 +1004,23 @@ export class FulfillmentService {
     return { ok: true, matched: true, picked_qty: pickedQty, expected_qty: task.expected_qty, status: full ? 'picked' : 'in_progress' }
   }
 
+  /** CONFIRMAR SEPARAÇÃO (passo entre a lista impressa e a bipagem): marca/desmarca
+   *  itens como "já no carrinho". O pedido só vai pra bipagem/nota/etiqueta quando
+   *  TODOS os itens dele estão no carrinho (a tela filtra por staged_at). */
+  async stageTasks(orgId: string, userId: string, taskIds: string[], staged: boolean): Promise<{ ok: boolean; count: number }> {
+    const ids = [...new Set((taskIds ?? []).filter((x) => typeof x === 'string' && x))].slice(0, 500)
+    if (!ids.length) throw new BadRequestException('Nenhum item informado.')
+    const { data } = await supabaseAdmin.from('pick_tasks').select('id, warehouse_id')
+      .eq('organization_id', orgId).in('id', ids).in('status', ['pending', 'in_progress'])
+    const rows = (data ?? []) as Array<{ id: string; warehouse_id: string }>
+    if (!rows.length) return { ok: true, count: 0 }
+    for (const wh of [...new Set(rows.map((r) => r.warehouse_id))]) await this.assertCan(orgId, userId, wh, 'pick')
+    await supabaseAdmin.from('pick_tasks')
+      .update(staged ? { staged_at: new Date().toISOString(), staged_by: userId } : { staged_at: null, staged_by: null })
+      .eq('organization_id', orgId).in('id', rows.map((r) => r.id))
+    return { ok: true, count: rows.length }
+  }
+
   /** Concluir item SEM bipar (M16): exceção de supervisor, sempre com motivo no log.
    *  A tela do separador não usa — conclui bipando. */
   async pickComplete(orgId: string, userId: string, taskId: string, reason: string) {
@@ -1047,6 +1064,15 @@ export class FulfillmentService {
     const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
     const refs = await this.foRefs(orgId, foIds)
     const itemsByFo = await this.itemsByFo(orgId, foIds)
+    // etiqueta já impressa (na bipagem) → a conferência só confere e expede
+    const etiquetaDe = new Map<string, { printed_at: string | null; tracking_code: string | null }>()
+    if (foIds.length) {
+      const { data: ets } = await supabaseAdmin.from('shipment_labels').select('fulfillment_order_id, printed_at, tracking_code')
+        .eq('organization_id', orgId).in('fulfillment_order_id', foIds).order('printed_at', { ascending: false })
+      for (const e of (ets ?? []) as Array<{ fulfillment_order_id: string; printed_at: string | null; tracking_code: string | null }>) {
+        if (!etiquetaDe.has(e.fulfillment_order_id)) etiquetaDe.set(e.fulfillment_order_id, { printed_at: e.printed_at, tracking_code: e.tracking_code })
+      }
+    }
     // M10 — mais urgente primeiro (prazo real da plataforma; sem prazo vai pro fim,
     // empate mantém a ordem de chegada que veio do banco)
     const prazo = (t: Record<string, unknown>) => {
@@ -1059,6 +1085,7 @@ export class FulfillmentService {
       ...t,
       order: refs.get(t.fulfillment_order_id as string) ?? null,
       items: itemsByFo.get(t.fulfillment_order_id as string) ?? [],
+      label: etiquetaDe.get(t.fulfillment_order_id as string) ?? null,
     }))
   }
 
@@ -1111,10 +1138,17 @@ export class FulfillmentService {
     await this.assertCan(orgId, userId, pack.warehouse_id, 'pack')
     if (!pack.scanned_order_at) throw new BadRequestException('Bipe o pedido antes de fechar a conferência.')
     if (pack.requires_photo && !pack.photo_url) throw new BadRequestException('Este pedido exige foto antes de fechar.')
-    await supabaseAdmin.from('pack_tasks').update({ status: 'packed', packed_at: new Date().toISOString(), packed_by: userId }).eq('id', packId).eq('organization_id', orgId)
-    await supabaseAdmin.from('fulfillment_orders').update({ status: 'packed' }).eq('id', pack.fulfillment_order_id).eq('organization_id', orgId)
-    await this.log(orgId, userId, 'pack_complete', { warehouseId: pack.warehouse_id, packTaskId: packId, fulfillmentOrderId: pack.fulfillment_order_id })
-    return { ok: true }
+    // etiqueta já saiu na bipagem → a conferência é o último passo: fecha = expedido
+    const { data: et } = await supabaseAdmin.from('shipment_labels').select('id')
+      .eq('organization_id', orgId).eq('fulfillment_order_id', pack.fulfillment_order_id).limit(1)
+    const jaTemEtiqueta = ((et ?? []) as unknown[]).length > 0
+    const agora = new Date().toISOString()
+    await supabaseAdmin.from('pack_tasks').update(jaTemEtiqueta
+      ? { status: 'shipped', packed_at: agora, packed_by: userId, shipped_at: agora }
+      : { status: 'packed', packed_at: agora, packed_by: userId }).eq('id', packId).eq('organization_id', orgId)
+    await supabaseAdmin.from('fulfillment_orders').update({ status: jaTemEtiqueta ? 'shipped' : 'packed' }).eq('id', pack.fulfillment_order_id).eq('organization_id', orgId)
+    await this.log(orgId, userId, 'pack_complete', { warehouseId: pack.warehouse_id, packTaskId: packId, fulfillmentOrderId: pack.fulfillment_order_id, payload: { expedido: jaTemEtiqueta } })
+    return { ok: true, expedido: jaTemEtiqueta }
   }
 
   // ════════════════════════════════════════════════════════════════════
@@ -1163,11 +1197,11 @@ export class FulfillmentService {
     return { ok: true, id: (data as { id: string } | null)?.id, aiSuggested: aiSeverity ? { severity: aiSeverity, resolution: aiResolution, confidence: aiConfidence } : null }
   }
 
-  async printLabel(orgId: string, userId: string, fulfillmentOrderId: string) {
+  async printLabel(orgId: string, userId: string, fulfillmentOrderId: string, origem: 'conferencia' | 'bipagem' = 'conferencia') {
     // Modo teste (settings.test_mode): etiqueta de ML sai simulada, sem chamar a API
     // do ML — garante que nada é enviado à plataforma durante a fase de validação.
     const { testMode } = fluxoFiscal(await this.getSettings(orgId))
-    const r = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem: 'conferencia' })
+    const r = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem })
     const pdfBase64 = r.format === 'PDF' && r.storagePath ? await this.labels.fileBase64(r.storagePath) : null
     const { storagePath: _sp, ...resposta } = r
     return { ...resposta, pdfBase64 }
@@ -1316,14 +1350,14 @@ export class FulfillmentService {
 
   /** Gera a etiqueta, grava em shipment_labels, marca o pedido como despachado e
    *  registra quem imprimiu. Compartilhado entre a conferência e a tela de Etiquetas. */
-  private async registrarEtiqueta(orgId: string, userId: string, fulfillmentOrderId: string, opts: { testMode: boolean; origem: 'conferencia' | 'etiquetas' }) {
+  private async registrarEtiqueta(orgId: string, userId: string, fulfillmentOrderId: string, opts: { testMode: boolean; origem: 'conferencia' | 'etiquetas' | 'bipagem' }) {
     const fo = await this.getFo(orgId, fulfillmentOrderId)
     const items = await this.itemsByFoOne(orgId, fulfillmentOrderId)
     // TRAVA FISCAL (settings.nf_antes_da_etiqueta): NF-e autorizada antes da etiqueta
     // e, na conferência, itens da nota = itens separados. Modo teste não trava.
     const fluxo = fluxoFiscal(await this.getSettings(orgId))
     const exigirNota = fluxo.nfAntesDaEtiqueta && !opts.testMode
-    const separado = exigirNota && opts.origem === 'conferencia' ? await this.separadoPorSku(orgId, fulfillmentOrderId) : undefined
+    const separado = exigirNota && opts.origem !== 'etiquetas' ? await this.separadoPorSku(orgId, fulfillmentOrderId) : undefined
     const ehMl = fo.source_type === 'marketplace' && (fo.channel ?? '') === 'mercadolivre'
     // Shopee/TikTok: a nota é do emissor do e-Click (fulfillment_invoices, Fiscal → Fila).
     // Loja própria/B2B ainda não têm emissão no e-Click (a fila fiscal só lê `orders`
@@ -1348,9 +1382,19 @@ export class FulfillmentService {
     }).select('id').maybeSingle()
     if (error) throw new BadRequestException(`Erro ao salvar etiqueta: ${error.message}`)
 
-    // marca pedido como shipped + pack shipped
-    await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId)
-    await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId)
+    // etiqueta na BIPAGEM (fluxo do dono, 14/12): a bipagem já conferiu item/kit →
+    // pacote etiquetado = PRONTO PRA EXPEDIR ('packed'). Não é 'shipped': a saída é
+    // confirmada no fim (conferência de pacotes) ou pelo ML ao entregar na agência.
+    // Nos outros caminhos a etiqueta é o próprio despacho.
+    if (opts.origem === 'bipagem') {
+      const agora = new Date().toISOString()
+      await supabaseAdmin.from('fulfillment_orders').update({ status: 'packed' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId).in('status', ['picking', 'packing'])
+      await supabaseAdmin.from('pack_tasks').update({ status: 'packed', packed_at: agora, packed_by: userId })
+        .eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress'])
+    } else {
+      await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId)
+      await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId)
+    }
     await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem, nota: notaLog } })
 
     const signedUrl = await this.labels.signedUrl(result.storagePath, 600)

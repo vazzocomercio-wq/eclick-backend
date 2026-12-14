@@ -397,6 +397,13 @@ export class FulfillmentController {
     return this.svc.pickQueue(this.org(u), warehouseId)
   }
 
+  /** Confirmar separação: itens já no carrinho (ticar ou bipar na tela). */
+  @Post('pick-tasks/stage')
+  stage(@ReqUser() u: ReqUserPayload, @Body() body: { taskIds: string[]; staged?: boolean }) {
+    if (!Array.isArray(body?.taskIds)) throw new BadRequestException('Envie taskIds[].')
+    return this.svc.stageTasks(this.org(u), u.id, body.taskIds, body.staged !== false)
+  }
+
   @Post('pick-tasks/:id/scan-item')
   scanItem(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { code: string }) {
     if (!body?.code) throw new BadRequestException('Código bipado vazio.')
@@ -467,9 +474,9 @@ export class FulfillmentController {
 
   // ── Etiqueta ─────────────────────────────────────────────────────────
   @Post('shipment-labels/print')
-  printLabel(@ReqUser() u: ReqUserPayload, @Body() body: { fulfillmentOrderId: string }) {
+  printLabel(@ReqUser() u: ReqUserPayload, @Body() body: { fulfillmentOrderId: string; origem?: 'conferencia' | 'bipagem' }) {
     if (!body?.fulfillmentOrderId) throw new BadRequestException('fulfillmentOrderId obrigatório.')
-    return this.svc.printLabel(this.org(u), u.id, body.fulfillmentOrderId)
+    return this.svc.printLabel(this.org(u), u.id, body.fulfillmentOrderId, body.origem === 'bipagem' ? 'bipagem' : 'conferencia')
   }
 
   // ── Etiquetas do dia (operação simples, sem bipar) ───────────────────
