@@ -474,6 +474,102 @@ export class FulfillmentService {
     return { cancelled, full }
   }
 
+  /** Varredura (cron 30 min): pedido ML aberto no CD que o ML (AO VIVO) já mostra
+   *  como entregue na agência / coletado / enviado / entregue → foi despachado
+   *  por fora: sai da fila do CD como 'shipped' (não é cancelamento). */
+  async sweepDespachadosForaDoCd(orgId: string): Promise<{ fechados: number }> {
+    const { data } = await supabaseAdmin
+      .from('fulfillment_orders').select('id, source_id')
+      .eq('organization_id', orgId).eq('source_type', 'marketplace')
+      .in('status', ['received', 'picking', 'packing', 'packed', 'blocked'])
+      .not('source_id', 'is', null).limit(1000)
+    const fos = (data ?? []) as Array<{ id: string; source_id: string }>
+    if (!fos.length) return { fechados: 0 }
+    // envio (shipping_id) e conta (seller_id) de cada pedido — só ML tem shipping_id
+    const envioDe = new Map<string, { seller: number; ship: string }>()
+    const ids = [...new Set(fos.map((f) => f.source_id))]
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data: rows } = await supabaseAdmin.from('orders').select('external_order_id, seller_id, shipping_id, platform')
+        .eq('organization_id', orgId).in('external_order_id', ids.slice(i, i + 200)).not('shipping_id', 'is', null)
+      for (const r of (rows ?? []) as Array<{ external_order_id: string; seller_id: number | null; shipping_id: string | number; platform: string | null }>) {
+        if (r.platform && r.platform !== 'mercadolivre') continue
+        if (r.seller_id && !envioDe.has(String(r.external_order_id))) envioDe.set(String(r.external_order_id), { seller: Number(r.seller_id), ship: String(r.shipping_id) })
+      }
+    }
+    const porConta = new Map<number, string[]>()
+    for (const e of envioDe.values()) porConta.set(e.seller, [...(porConta.get(e.seller) ?? []), e.ship])
+    const situacao = new Map<string, MlShipmentStatus>()
+    for (const [seller, ships] of porConta) {
+      try { for (const [k, v] of await this.labels.mlShipments(orgId, seller, [...new Set(ships)])) situacao.set(k, v) }
+      catch (e) { this.logger.warn(`[sweep-despachados] conta ${seller}: ${(e as Error).message}`) }
+    }
+    let fechados = 0
+    for (const fo of fos) {
+      const e = envioDe.get(fo.source_id); if (!e) continue
+      const s = situacao.get(e.ship); if (!s || !jaSaiuDoVendedor(s)) continue
+      const motivo = `Despachado fora do CD (ML: ${s.status}${s.substatus ? '/' + s.substatus : ''})`
+      await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped', block_reason: motivo })
+        .eq('id', fo.id).eq('organization_id', orgId).not('status', 'in', '(shipped,cancelled)')
+      await supabaseAdmin.from('pick_tasks').update({ status: 'cancelled', block_reason: motivo })
+        .eq('fulfillment_order_id', fo.id).eq('organization_id', orgId).in('status', ['pending', 'in_progress', 'blocked'])
+      await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() })
+        .eq('fulfillment_order_id', fo.id).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress', 'packed', 'blocked'])
+      fechados++
+    }
+    if (fechados) this.logger.log(`[sweep-despachados] org=${orgId.slice(0, 8)} fechados=${fechados}`)
+    return { fechados }
+  }
+
+  /** UMA VEZ por org (marca settings.pre_virada_importada_em): traz pro CD os pedidos
+   *  ML pagos antes da virada que o ML (AO VIVO) ainda mostra como "pronto pra
+   *  enviar" e não despachados. Os já despachados/Full/cancelados ficam de fora. */
+  async importarPendentesAntesDaVirada(orgId: string, dias = 30): Promise<{ importados: number; avaliados: number; skipped?: boolean }> {
+    const s = await this.getSettings(orgId)
+    const virada = viradaDe(s)
+    const cfg = (s.settings ?? {}) as Record<string, unknown>
+    if (!virada || cfg.pre_virada_importada_em || !s.auto_ingest_enabled) return { importados: 0, avaliados: 0, skipped: true }
+    const desde = new Date(Date.now() - dias * 86400_000).toISOString()
+    const { data: rows } = await supabaseAdmin.from('orders')
+      .select('external_order_id, seller_id, shipping_id, lt:raw_data->shipping->>logistic_type')
+      .eq('organization_id', orgId).eq('status', 'paid').eq('platform', 'mercadolivre')
+      .gte('created_at', desde).lt('created_at', virada.toISOString())
+      .not('shipping_id', 'is', null)
+      // o que o banco já sabe que saiu nem vai pro ML (o resto é conferido AO VIVO)
+      .or('shipping_status.is.null,shipping_status.not.in.(shipped,delivered,cancelled,not_delivered)')
+      .limit(2000)
+    const linhas = ((rows ?? []) as unknown as Array<{ external_order_id: string; seller_id: number | null; shipping_id: string | number; lt: string | null }>)
+      .filter((r) => r.lt !== 'fulfillment' && r.seller_id)
+    const { data: ex } = await supabaseAdmin.from('fulfillment_orders').select('source_id')
+      .eq('organization_id', orgId).eq('source_type', 'marketplace').not('source_id', 'is', null)
+    const jaTem = new Set(((ex ?? []) as Array<{ source_id: string }>).map((r) => r.source_id))
+    const candidatos = linhas.filter((r) => !jaTem.has(String(r.external_order_id)))
+    const porConta = new Map<number, string[]>()
+    for (const r of candidatos) porConta.set(Number(r.seller_id), [...(porConta.get(Number(r.seller_id)) ?? []), String(r.shipping_id)])
+    const situacao = new Map<string, MlShipmentStatus>()
+    for (const [seller, ships] of porConta) {
+      try { for (const [k, v] of await this.labels.mlShipments(orgId, seller, [...new Set(ships)])) situacao.set(k, v) }
+      catch (e) { this.logger.warn(`[pre-virada] conta ${seller}: ${(e as Error).message}`) }
+    }
+    let importados = 0
+    const feitos = new Set<string>()
+    for (const r of candidatos) {
+      const ext = String(r.external_order_id)
+      if (feitos.has(ext)) continue
+      feitos.add(ext)
+      const st = situacao.get(String(r.shipping_id))
+      if (!st || !aindaParaDespachar(st)) continue
+      try {
+        await this.seed(orgId, { source: 'marketplace', externalOrderId: ext, warehouseId: s.default_warehouse_id ?? undefined })
+        importados++
+      } catch (e) { this.logger.warn(`[pre-virada] ${ext}: ${(e as Error).message}`) }
+    }
+    await supabaseAdmin.from('fulfillment_settings')
+      .update({ settings: { ...cfg, pre_virada_importada_em: new Date().toISOString(), pre_virada_importados: importados } })
+      .eq('organization_id', orgId)
+    this.logger.log(`[pre-virada] org=${orgId.slice(0, 8)} avaliados=${feitos.size} importados=${importados}`)
+    return { importados, avaliados: feitos.size }
+  }
+
   /** Webhook de pedido cancelado (ML): cancela já, sem esperar a varredura. Best-effort. */
   async cancelFromMarketplace(orgId: string, externalOrderId: string): Promise<void> {
     try {
@@ -1718,6 +1814,20 @@ function decodeImage(input: string, mimeHint?: string): { buffer: Buffer; mime: 
 }
 
 /** Data de virada da auto-ingestão (settings.auto_ingest_since), se houver. */
+/** Envio ML que já saiu das mãos do vendedor (agência/coleta/transporte/entregue). */
+const SAIU_SUBSTATUS = ['dropped_off', 'picked_up', 'in_hub', 'authorized_by_carrier', 'in_transit', 'out_for_delivery']
+function jaSaiuDoVendedor(s: MlShipmentStatus): boolean {
+  if (['shipped', 'delivered', 'not_delivered'].includes(s.status ?? '')) return true
+  return s.status === 'ready_to_ship' && SAIU_SUBSTATUS.includes(s.substatus ?? '')
+}
+/** Envio ML ainda com o vendedor: pronto pra enviar (nota, etiqueta, impresso) ou
+ *  retido pelo ML pra outro dia (pending/buffered). */
+function aindaParaDespachar(s: MlShipmentStatus): boolean {
+  if (s.logisticType === 'fulfillment') return false
+  if (s.status === 'pending') return true
+  return s.status === 'ready_to_ship' && !SAIU_SUBSTATUS.includes(s.substatus ?? '')
+}
+
 function viradaDe(s: Pick<FulfillmentSettings, 'settings'>): Date | null {
   const v = (s.settings as { auto_ingest_since?: unknown } | null)?.auto_ingest_since
   const d = typeof v === 'string' ? new Date(v) : null

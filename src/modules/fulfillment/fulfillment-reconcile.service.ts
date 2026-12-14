@@ -46,6 +46,12 @@ export class FulfillmentReconcileService {
       for (const o of (orgs ?? []) as Array<{ organization_id: string }>) {
         try { await this.fulfillment.sweepMarketplaceClosed(o.organization_id) }
         catch (e) { this.logger.warn(`[sweep] org=${o.organization_id.slice(0, 8)}: ${(e as Error).message}`) }
+        // despachado por fora (agência/coleta) → sai da fila do CD (status ao vivo do ML)
+        try { await this.fulfillment.sweepDespachadosForaDoCd(o.organization_id) }
+        catch (e) { this.logger.warn(`[sweep-despachados] org=${o.organization_id.slice(0, 8)}: ${(e as Error).message}`) }
+        // uma vez só: pendentes pagos antes da virada que o ML ainda mostra pra enviar
+        try { await this.fulfillment.importarPendentesAntesDaVirada(o.organization_id) }
+        catch (e) { this.logger.warn(`[pre-virada] org=${o.organization_id.slice(0, 8)}: ${(e as Error).message}`) }
       }
     } catch (e) {
       this.logger.warn(`[sweep] tick falhou: ${(e as Error).message}`)
