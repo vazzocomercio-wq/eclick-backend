@@ -472,7 +472,7 @@ export class FulfillmentController {
     return this.svc.saidaQueue(this.org(u), warehouseId)
   }
   @Post('saida/confirmar')
-  confirmarSaida(@ReqUser() u: ReqUserPayload, @Body() body: { foIds: string[]; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
+  confirmarSaida(@ReqUser() u: ReqUserPayload, @Body() body: { foIds: string[]; pacotes?: number; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
     if (!Array.isArray(body?.foIds)) throw new BadRequestException('Envie foIds[].')
     return this.svc.confirmarSaida(this.org(u), u.id, body)
   }
