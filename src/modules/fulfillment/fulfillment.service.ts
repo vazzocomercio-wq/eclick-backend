@@ -1357,6 +1357,7 @@ export class FulfillmentService {
     // e, na conferência, itens da nota = itens separados. Modo teste não trava.
     const fluxo = fluxoFiscal(await this.getSettings(orgId))
     const exigirNota = fluxo.nfAntesDaEtiqueta && !opts.testMode
+    if (opts.origem !== 'etiquetas') await this.exigirPacoteCompleto(orgId, fulfillmentOrderId)
     const separado = exigirNota && opts.origem !== 'etiquetas' ? await this.separadoPorSku(orgId, fulfillmentOrderId) : undefined
     const ehMl = fo.source_type === 'marketplace' && (fo.channel ?? '') === 'mercadolivre'
     // Shopee/TikTok: a nota é do emissor do e-Click (fulfillment_invoices, Fiscal → Fila).
@@ -1386,14 +1387,17 @@ export class FulfillmentService {
     // pacote etiquetado = PRONTO PRA EXPEDIR ('packed'). Não é 'shipped': a saída é
     // confirmada no fim (conferência de pacotes) ou pelo ML ao entregar na agência.
     // Nos outros caminhos a etiqueta é o próprio despacho.
+    // pacote com vários pedidos (mesmo envio): a etiqueta vale pra todos
+    const doPacote = opts.origem === 'etiquetas' ? [fulfillmentOrderId] : (await this.fosDoMesmoEnvio(orgId, fulfillmentOrderId)).map((g) => g.id)
+    const idsPacote = doPacote.length ? doPacote : [fulfillmentOrderId]
     if (opts.origem === 'bipagem') {
       const agora = new Date().toISOString()
-      await supabaseAdmin.from('fulfillment_orders').update({ status: 'packed' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId).in('status', ['picking', 'packing'])
+      await supabaseAdmin.from('fulfillment_orders').update({ status: 'packed' }).in('id', idsPacote).eq('organization_id', orgId).in('status', ['picking', 'packing'])
       await supabaseAdmin.from('pack_tasks').update({ status: 'packed', packed_at: agora, packed_by: userId })
-        .eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress'])
+        .in('fulfillment_order_id', idsPacote).eq('organization_id', orgId).in('status', ['awaiting_pick', 'ready_to_pack', 'in_progress'])
     } else {
-      await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).eq('id', fulfillmentOrderId).eq('organization_id', orgId)
-      await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).eq('fulfillment_order_id', fulfillmentOrderId).eq('organization_id', orgId)
+      await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).in('id', idsPacote).eq('organization_id', orgId)
+      await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).in('fulfillment_order_id', idsPacote).eq('organization_id', orgId)
     }
     await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem, nota: notaLog } })
 
@@ -1617,11 +1621,28 @@ export class FulfillmentService {
         codes: [...new Set([f.reference, f.source_id, envio, et?.tracking].filter((x): x is string => !!x).map((x) => String(x).trim().toUpperCase()))],
       }
     })
-    return { pacotes, total: pacotes.length, generatedAt: new Date().toISOString() }
+    // pedidos do mesmo envio (carrinho do ML) = 1 pacote físico só
+    const porEnvio = new Map<string, (typeof pacotes)[number] & { foIds: string[] }>()
+    const unidos: Array<(typeof pacotes)[number] & { foIds: string[] }> = []
+    for (const p of pacotes) {
+      const atual = p.shipmentId ? porEnvio.get(p.shipmentId) : undefined
+      if (atual) {
+        atual.foIds.push(p.id)
+        atual.reference = `${atual.reference} + ${p.reference}`
+        atual.itemsCount += p.itemsCount
+        atual.tracking = atual.tracking ?? p.tracking
+        atual.codes = [...new Set([...atual.codes, ...p.codes])]
+        continue
+      }
+      const novo = { ...p, foIds: [p.id] }
+      if (p.shipmentId) porEnvio.set(p.shipmentId, novo)
+      unidos.push(novo)
+    }
+    return { pacotes: unidos, total: unidos.length, generatedAt: new Date().toISOString() }
   }
 
   /** Confirma a saída do lote: grava o romaneio e marca os pedidos como expedidos. */
-  async confirmarSaida(orgId: string, userId: string, input: { foIds: string[]; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
+  async confirmarSaida(orgId: string, userId: string, input: { foIds: string[]; pacotes?: number; expected?: number; destino?: string | null; notes?: string | null; warehouseId?: string | null }) {
     const ids = [...new Set((input.foIds ?? []).filter((x) => typeof x === 'string' && x))].slice(0, 500)
     if (!ids.length) throw new BadRequestException('Nenhum pacote conferido.')
     const { data } = await supabaseAdmin.from('fulfillment_orders').select('id, warehouse_id')
@@ -1633,7 +1654,7 @@ export class FulfillmentService {
     const { data: rom, error } = await supabaseAdmin.from('fulfillment_dispatches').insert({
       organization_id: orgId, warehouse_id: input.warehouseId ?? ok[0].warehouse_id ?? null, created_by: userId,
       destino: input.destino?.trim() || null, notes: input.notes?.trim() || null,
-      packages: okIds.length, expected: Math.max(input.expected ?? okIds.length, okIds.length), fo_ids: okIds,
+      packages: Math.min(input.pacotes ?? okIds.length, okIds.length), expected: Math.max(input.expected ?? okIds.length, input.pacotes ?? okIds.length), fo_ids: okIds,
     }).select('id, created_at').maybeSingle()
     if (error) throw new BadRequestException(`Erro ao gravar o romaneio: ${error.message}`)
     const agora = new Date().toISOString()
@@ -1841,10 +1862,47 @@ export class FulfillmentService {
   }
 
   /** Quantidade SEPARADA (bipada) por SKU — base da conferência fiscal. */
+  /** Pedidos que saem no MESMO pacote/etiqueta (carrinho do ML: N pedidos do
+   *  mesmo comprador, 1 envio, 1 NF). Inclui o próprio. */
+  private async fosDoMesmoEnvio(orgId: string, foId: string): Promise<Array<{ id: string; reference: string | null; status: string }>> {
+    const { data: fo } = await supabaseAdmin.from('fulfillment_orders').select('id, reference, status, shipment_id')
+      .eq('organization_id', orgId).eq('id', foId).maybeSingle()
+    const f = fo as { id: string; reference: string | null; status: string; shipment_id: string | null } | null
+    if (!f) return []
+    if (!f.shipment_id) return [{ id: f.id, reference: f.reference, status: f.status }]
+    const { data } = await supabaseAdmin.from('fulfillment_orders').select('id, reference, status')
+      .eq('organization_id', orgId).eq('shipment_id', f.shipment_id).neq('status', 'cancelled')
+    const out = (data ?? []) as Array<{ id: string; reference: string | null; status: string }>
+    return out.some((x) => x.id === f.id) ? out : [...out, { id: f.id, reference: f.reference, status: f.status }]
+  }
+
+  /** Pacote com vários pedidos: trava a etiqueta enquanto algum não foi separado,
+   *  com mensagem que diz QUAL pedido/SKU falta (a NF e a etiqueta são do pacote). */
+  private async exigirPacoteCompleto(orgId: string, foId: string) {
+    const grupo = await this.fosDoMesmoEnvio(orgId, foId)
+    if (grupo.length < 2) return
+    const { data } = await supabaseAdmin.from('pick_tasks').select('fulfillment_order_id, sku, expected_qty, picked_qty, status')
+      .eq('organization_id', orgId).in('fulfillment_order_id', grupo.map((g) => g.id)).neq('status', 'cancelled')
+    const tasks = (data ?? []) as Array<{ fulfillment_order_id: string; sku: string; expected_qty: number; picked_qty: number | null; status: string }>
+    const faltas: string[] = []
+    for (const g of grupo) {
+      if (g.id === foId) continue
+      const ts = tasks.filter((t) => t.fulfillment_order_id === g.id)
+      const abertas = ts.filter((t) => t.status !== 'picked')
+      if (!ts.length) faltas.push(`#${g.reference ?? g.id.slice(0, 8)} (ainda não entrou na fila de separação)`)
+      else if (abertas.length) faltas.push(`#${g.reference ?? g.id.slice(0, 8)}: ${abertas.map((t) => `${t.expected_qty - (t.picked_qty ?? 0)}× ${t.sku}`).join(', ')}`)
+    }
+    if (faltas.length) {
+      throw new BadRequestException(`Este pacote junta ${grupo.length} pedidos do mesmo comprador (uma nota e uma etiqueta só). Falta separar ${faltas.join(' · ')}. Separe e bipe esse pedido — a etiqueta sai nele.`)
+    }
+  }
+
   private async separadoPorSku(orgId: string, foId: string): Promise<Map<string, number>> {
+    const grupo = await this.fosDoMesmoEnvio(orgId, foId)
+    const ids = grupo.length ? grupo.map((g) => g.id) : [foId]
     const { data } = await supabaseAdmin
       .from('pick_tasks').select('sku, picked_qty')
-      .eq('organization_id', orgId).eq('fulfillment_order_id', foId).neq('status', 'cancelled')
+      .eq('organization_id', orgId).in('fulfillment_order_id', ids).neq('status', 'cancelled')
     const m = new Map<string, number>()
     for (const r of (data ?? []) as Array<{ sku: string; picked_qty: number | null }>) m.set(r.sku, (m.get(r.sku) ?? 0) + (Number(r.picked_qty) || 0))
     return m
