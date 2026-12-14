@@ -721,7 +721,7 @@ export class FulfillmentService {
 
   /** Itens de cada pedido + apelido do comprador, pro card do painel.
    *  Best-effort e em lotes (o painel pode ter centenas de pedidos). */
-  private async boardDetalhes(orgId: string, orders: Array<{ id: string; source_type?: string | null; source_id?: string | null }>) {
+  private async boardDetalhes(orgId: string, orders: Array<{ id: string; source_type?: string | null; source_id?: string | null }>, soApelido?: Array<{ id: string; source_type?: string | null; source_id?: string | null }>) {
     const itensPorFo = new Map<string, Array<{ sku: string; title: string | null; qty: number; image_url: string | null }>>()
     const apelidos = new Map<string, string>()
     const lotes = <T,>(arr: T[], n = 150) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n))
@@ -734,13 +734,13 @@ export class FulfillmentService {
           .order('location_seq', { ascending: true, nullsFirst: false })
         tasks.push(...((data ?? []) as typeof tasks))
       }
-      const fotos = await this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku))
+      const fotos = tasks.length ? await this.fotosCapaPorSku(orgId, tasks.map((t) => t.sku)) : new Map<string, string>()
       for (const t of tasks) {
         const arr = itensPorFo.get(t.fulfillment_order_id) ?? []
         arr.push({ sku: t.sku, title: t.title, qty: t.expected_qty, image_url: fotos.get(t.sku) ?? null })
         itensPorFo.set(t.fulfillment_order_id, arr)
       }
-      const srcIds = [...new Set(orders.filter((o) => o.source_type === 'marketplace' && o.source_id).map((o) => o.source_id as string))]
+      const srcIds = [...new Set((soApelido ?? orders).filter((o) => o.source_type === 'marketplace' && o.source_id).map((o) => o.source_id as string))]
       for (const ids of lotes(srcIds)) {
         const { data } = await supabaseAdmin.from('orders').select('external_order_id, buyer_username')
           .eq('organization_id', orgId).in('external_order_id', ids).not('buyer_username', 'is', null)
@@ -1423,9 +1423,11 @@ export class FulfillmentService {
     const map = new Map<string, Record<string, unknown>>()
     if (foIds.length === 0) return map
     const { data } = await supabaseAdmin
-      .from('fulfillment_orders').select('id, reference, channel, source_type, customer, items_count, status, account_id, company_id, pick_profile, sla_deadline, platform_handling_deadline')
+      .from('fulfillment_orders').select('id, reference, channel, source_type, source_id, customer, items_count, status, account_id, company_id, pick_profile, sla_deadline, platform_handling_deadline')
       .eq('organization_id', orgId).in('id', foIds)
     const orders = (data ?? []) as Array<Record<string, unknown>>
+    // apelido do comprador (marketplace) — aparece na fila e na lista impressa
+    const { apelidos } = await this.boardDetalhes(orgId, [], orders.map((o) => ({ id: o.id as string, source_type: o.source_type as string | null, source_id: o.source_id as string | null })))
     // Rótulo de conta/empresa: sem isso a fila mostra só "mercadolivre" genérico e o
     // operador não distingue as contas (ex.: VAZZO_ vs V20251215…, Shopee, loja).
     const accIds = [...new Set(orders.map((o) => o.account_id as string | null).filter((x): x is string => !!x))]
@@ -1449,6 +1451,7 @@ export class FulfillmentService {
         platform: accId ? accMap.get(accId)?.platform ?? null : null,
         accountActive: accId ? accMap.get(accId)?.active ?? true : true,
         companyName: compId ? compMap.get(compId) ?? null : null,
+        customerNickname: r.source_type === 'marketplace' && r.source_id ? apelidos.get(r.source_id as string) ?? null : null,
       })
     }
     return map
