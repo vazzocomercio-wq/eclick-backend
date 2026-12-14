@@ -290,7 +290,8 @@ export class FulfillmentLabelsService {
           let handlingDeadline = pick(d?.lead_time?.estimated_handling_limit?.date)
           // envio por agência (xd_drop_off) não traz o limite no lead_time — o
           // "despachar até" impresso na etiqueta vem do /sla
-          if (!handlingDeadline && status === 'ready_to_ship') handlingDeadline = await mlSlaDate(token, id)
+          // envio retido pelo ML (pending/buffered) também: o prazo muda quando o ML adia
+          if (!handlingDeadline && (status === 'ready_to_ship' || status === 'pending')) handlingDeadline = await mlSlaDate(token, id)
           out.set(id, {
             status,
             substatus: pick(d?.substatus),
