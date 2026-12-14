@@ -1,7 +1,7 @@
 import { Injectable, Logger, BadRequestException, NotFoundException, ForbiddenException } from '@nestjs/common'
 import { supabaseAdmin } from '../../common/supabase'
 import { FulfillmentAiService } from './fulfillment-ai.service'
-import { FulfillmentLabelsService, FULFILLMENT_BUCKET, divergenciasNota, mensagemDivergencia, type MlShipmentStatus, type LabelResult } from './fulfillment-labels.service'
+import { FulfillmentLabelsService, FULFILLMENT_BUCKET, divergenciasNota, mensagemDivergencia, type MlShipmentStatus, type LabelResult, type NotaMlStatus } from './fulfillment-labels.service'
 import { FulfillmentAccountsService, type PlatformTiming } from './fulfillment-accounts.service'
 import { FulfillmentLocationsService } from './fulfillment-locations.service'
 import { computePickProfile } from './fulfillment-carts.service'
@@ -1000,6 +1000,7 @@ export class FulfillmentService {
       warehouseId: task.warehouse_id, pickTaskId: taskId, fulfillmentOrderId: task.fulfillment_order_id,
       payload: { scanned: code, picked_qty: pickedQty },
     })
+    if (full) this.aoTerminarSeparacao(orgId, task.fulfillment_order_id)
     return { ok: true, matched: true, picked_qty: pickedQty, expected_qty: task.expected_qty, status: full ? 'picked' : 'in_progress' }
   }
 
@@ -1015,6 +1016,7 @@ export class FulfillmentService {
       .update({ status: 'picked', picked_qty: task.expected_qty, picked_at: new Date().toISOString(), picked_by: userId })
       .eq('id', taskId).eq('organization_id', orgId)
     await this.log(orgId, userId, 'pick_complete', { warehouseId: task.warehouse_id, pickTaskId: taskId, fulfillmentOrderId: task.fulfillment_order_id, payload: { sem_bipar: true, motivo, faltava: task.expected_qty - (task.picked_qty ?? 0) } })
+    this.aoTerminarSeparacao(orgId, task.fulfillment_order_id)
     return { ok: true }
   }
 
@@ -1165,8 +1167,38 @@ export class FulfillmentService {
     // Modo teste (settings.test_mode): etiqueta de ML sai simulada, sem chamar a API
     // do ML — garante que nada é enviado à plataforma durante a fase de validação.
     const { testMode } = fluxoFiscal(await this.getSettings(orgId))
-    const { storagePath: _sp, ...resposta } = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem: 'conferencia' })
-    return resposta
+    const r = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem: 'conferencia' })
+    const pdfBase64 = r.format === 'PDF' && r.storagePath ? await this.labels.fileBase64(r.storagePath) : null
+    const { storagePath: _sp, ...resposta } = r
+    return { ...resposta, pdfBase64 }
+  }
+
+  /** NF-e do pedido ML pelo EMISSOR DO ML: pede a emissão (se ainda não houver) e
+   *  devolve a situação. Idempotente — a tela chama de novo até 'autorizada'. */
+  async notaMlDoPedido(orgId: string, userId: string | null, foId: string): Promise<NotaMlStatus> {
+    const fo = await this.getFo(orgId, foId)
+    const ehMl = fo.source_type === 'marketplace' && (fo.channel ?? '') === 'mercadolivre'
+    if (!ehMl) return { status: 'nao_se_aplica', motivo: 'Pedido não é do Mercado Livre.' }
+    const fluxo = fluxoFiscal(await this.getSettings(orgId))
+    if (fluxo.emissorNfMl !== 'mercadolivre') return { status: 'nao_se_aplica', motivo: 'Nota do ML configurada para o emissor do e-Click.' }
+    if (fluxo.testMode) return { status: 'nao_se_aplica', motivo: 'Modo teste: nota não é emitida.' }
+    const r = await this.labels.emitirNotaMl(orgId, fo)
+    // operator_actions tem CHECK fechado de action_type → registro vai pro log do servidor
+    if (r.status !== 'pendente') this.logger.log(`[nf-ml] fo=${foId.slice(0, 8)} ${userId ? 'tela' : 'auto'} → ${r.status}${r.status === 'erro' ? ': ' + r.erro : ''}`)
+    return r
+  }
+
+  /** Separação terminou (todos os itens bipados) → já pede a NF ao ML em segundo
+   *  plano: quando o pedido chega na conferência a nota costuma estar autorizada. */
+  private aoTerminarSeparacao(orgId: string, foId: string): void {
+    void (async () => {
+      const { data } = await supabaseAdmin.from('pick_tasks').select('status')
+        .eq('organization_id', orgId).eq('fulfillment_order_id', foId).neq('status', 'cancelled')
+      const ts = (data ?? []) as Array<{ status: string }>
+      if (!ts.length || !ts.every((t) => t.status === 'picked')) return
+      const r = await this.notaMlDoPedido(orgId, null, foId)
+      if (r.status !== 'nao_se_aplica') this.logger.log(`[nf-ml] auto fo=${foId.slice(0, 8)} → ${r.status}${r.status === 'erro' ? ': ' + r.erro : ''}`)
+    })().catch((e) => this.logger.warn(`[nf-ml] auto fo=${foId.slice(0, 8)}: ${(e as Error).message}`))
   }
 
   // ════════════════════════════════════════════════════════════════════

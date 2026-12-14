@@ -18,6 +18,12 @@ interface FulfillmentOrderRow {
   customer: Record<string, unknown>
 }
 
+export type NotaMlStatus =
+  | { status: 'autorizada'; numero: number | string | null; serie: string | null }
+  | { status: 'pendente'; situacao: string }
+  | { status: 'erro'; erro: string }
+  | { status: 'nao_se_aplica'; motivo: string }
+
 export interface LabelResult {
   format: 'ZPL' | 'PDF' | 'PNG' | 'NONE'
   storagePath: string
@@ -218,6 +224,64 @@ export class FulfillmentLabelsService {
     if (error) throw new BadRequestException(`Falha ao salvar etiqueta: ${error.message}`)
 
     return { format: 'PDF', storagePath, trackingCode, marketplace: 'mercadolivre', logisticType: logisticType ?? undefined, nota }
+  }
+
+  /** Manda o EMISSOR DO ML (Faturador) emitir a NF-e do pedido e devolve a situação.
+   *  Idempotente: consulta antes (GET /users/{s}/invoices/orders/{id}) e só pede a
+   *  emissão (POST /users/{s}/invoices/orders {orders:[...]}) se ainda não existe
+   *  nota — carrinho manda TODOS os pedidos do pack (1 nota só). A autorização da
+   *  SEFAZ é assíncrona: 'pendente' = chamar de novo em alguns segundos. */
+  async emitirNotaMl(orgId: string, fo: FulfillmentOrderRow): Promise<NotaMlStatus> {
+    const externalId = fo.source_id
+    if (!externalId) return { status: 'erro', erro: 'Pedido ML sem número do pedido.' }
+    // conta (seller) + pedidos do mesmo carrinho
+    const { data: base } = await supabaseAdmin.from('orders')
+      .select('seller_id, pack_id:raw_data->>pack_id').eq('organization_id', orgId).eq('external_order_id', externalId).limit(1).maybeSingle()
+    const b = base as { seller_id: number | null; pack_id: string | null } | null
+    let pedidos = [externalId]
+    if (b?.pack_id) {
+      const { data: irmaos } = await supabaseAdmin.from('orders').select('external_order_id')
+        .eq('organization_id', orgId).eq('raw_data->>pack_id', b.pack_id)
+      const ids = [...new Set(((irmaos ?? []) as Array<{ external_order_id: string }>).map((r) => String(r.external_order_id)))]
+      if (ids.length) pedidos = ids
+    }
+    const { token, sellerId } = await this.mercadolivre.getTokenForOrg(orgId, b?.seller_id ? Number(b.seller_id) : undefined)
+    const H = { Authorization: `Bearer ${token}` }
+    const ler = (d: Record<string, any> | null): NotaMlStatus | null => {
+      if (!d || !d.status) return null
+      const st = String(d.status)
+      if (st === 'authorized') return { status: 'autorizada', numero: d.invoice_number ?? null, serie: d.invoice_series ?? null }
+      if (['rejected', 'error', 'cancelled', 'canceled', 'denied'].includes(st)) {
+        const errs = Array.isArray(d.errors) ? d.errors.map((e: any) => e?.message ?? e?.code ?? JSON.stringify(e)).join('; ') : ''
+        return { status: 'erro', erro: `Nota ${st} no ML${errs ? `: ${errs}` : ''}` }
+      }
+      return { status: 'pendente', situacao: st }
+    }
+    // 1. já existe nota pra algum pedido do carrinho?
+    for (const id of pedidos) {
+      try {
+        const { data } = await axios.get(`https://api.mercadolibre.com/users/${sellerId}/invoices/orders/${id}`, { headers: H, timeout: 15_000 })
+        const r = ler(data as Record<string, any>)
+        if (r) return r
+      } catch (e) {
+        const st = (e as { response?: { status?: number } })?.response?.status
+        if (st !== 404) return { status: 'erro', erro: `Não consegui consultar a nota no ML (HTTP ${st ?? '?'}).` }
+      }
+    }
+    // 2. não existe → pede a emissão ao Faturador do ML
+    try {
+      const { data } = await axios.post(`https://api.mercadolibre.com/users/${sellerId}/invoices/orders`,
+        { orders: pedidos.map((p) => Number(p)) }, { headers: { ...H, 'Content-Type': 'application/json' }, timeout: 30_000 })
+      this.logger.log(`[nf-ml] emissão pedida pedido=${externalId} (${pedidos.length} no carrinho) → ${(data as any)?.status ?? 'ok'}`)
+      return ler(data as Record<string, any>) ?? { status: 'pendente', situacao: 'solicitada' }
+    } catch (e) {
+      const resp = (e as { response?: { status?: number; data?: any } })?.response
+      const d = resp?.data ?? {}
+      const causa = Array.isArray(d.cause) ? d.cause.map((c: any) => c?.message ?? c).join('; ') : ''
+      const msg = [d.message, causa].filter(Boolean).join(' — ') || (e as Error).message
+      this.logger.warn(`[nf-ml] emissão pedido=${externalId} falhou HTTP ${resp?.status ?? '?'}: ${JSON.stringify(d).slice(0, 400)}`)
+      return { status: 'erro', erro: `O ML recusou a emissão da nota: ${msg}` }
+    }
   }
 
   /** NF-e do envio no emissor do ML (GET /users/{seller}/invoices/shipments/{id}).
