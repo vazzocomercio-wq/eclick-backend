@@ -231,7 +231,7 @@ export class FulfillmentLabelsService {
    *  emissão (POST /users/{s}/invoices/orders {orders:[...]}) se ainda não existe
    *  nota — carrinho manda TODOS os pedidos do pack (1 nota só). A autorização da
    *  SEFAZ é assíncrona: 'pendente' = chamar de novo em alguns segundos. */
-  async emitirNotaMl(orgId: string, fo: FulfillmentOrderRow): Promise<NotaMlStatus> {
+  async emitirNotaMl(orgId: string, fo: FulfillmentOrderRow, opts?: { soConsultar?: boolean }): Promise<NotaMlStatus> {
     const externalId = fo.source_id
     if (!externalId) return { status: 'erro', erro: 'Pedido ML sem número do pedido.' }
     // conta (seller) + pedidos do mesmo carrinho
@@ -268,6 +268,8 @@ export class FulfillmentLabelsService {
         if (st !== 404) return { status: 'erro', erro: `Não consegui consultar a nota no ML (HTTP ${st ?? '?'}).` }
       }
     }
+    // rotina de conferência: só LÊ — nunca emite documento fiscal por conta própria
+    if (opts?.soConsultar) return { status: 'pendente', situacao: 'nao_emitida' }
     // 2. não existe → pede a emissão ao Faturador do ML
     try {
       const { data } = await axios.post(`https://api.mercadolibre.com/users/${sellerId}/invoices/orders`,

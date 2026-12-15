@@ -38,6 +38,21 @@ export class FulfillmentReconcileService {
     await this.sweepAll()
   }
 
+  /** A cada 3 min: notas do ML "em processamento" (instabilidade ML/SEFAZ) — consulta
+   *  e marca as autorizadas pra aparecerem em "Etiqueta pronta para imprimir". */
+  @Cron('30 */3 * * * *', { name: 'fulfillment-nf-ml-pendentes' })
+  async conferirNotasMl(): Promise<void> {
+    try {
+      const { data: orgs } = await supabaseAdmin.from('fulfillment_settings').select('organization_id')
+      for (const o of (orgs ?? []) as Array<{ organization_id: string }>) {
+        try { await this.fulfillment.conferirNotasMlPendentes(o.organization_id) }
+        catch (e) { this.logger.warn(`[nf-ml] conferência org=${o.organization_id.slice(0, 8)}: ${(e as Error).message}`) }
+      }
+    } catch (e) {
+      this.logger.warn(`[nf-ml] conferência tick falhou: ${(e as Error).message}`)
+    }
+  }
+
   /** Cancelado no marketplace / Full → sai da fila do CD. Roda em TODA org que tem
    *  CD configurado (mesmo com auto-ingestão desligada pode haver pedido aberto). */
   private async sweepAll(): Promise<void> {
