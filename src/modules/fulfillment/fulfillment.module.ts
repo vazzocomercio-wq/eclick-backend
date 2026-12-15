@@ -1,3 +1,4 @@
+import { FulfillmentPrintAgentController } from './fulfillment-print-agent.controller'
 import { Module } from '@nestjs/common'
 import { FulfillmentController } from './fulfillment.controller'
 import { FulfillmentService } from './fulfillment.service'
@@ -25,7 +26,7 @@ import { MarketplaceModule } from '../marketplace/marketplace.module'
 @Module({
   // Composition + Marketplace: F2b-3 (emissão de NF-e explode kits e re-ingere o pedido Shopee ao vivo)
   imports:     [AiModule, MercadolivreModule, StockModule, CredentialsModule, CompositionModule, MarketplaceModule],
-  controllers: [FulfillmentController],
+  controllers: [FulfillmentController, FulfillmentPrintAgentController],
   providers:   [FulfillmentService, FulfillmentAiService, FulfillmentLabelsService, FulfillmentReconcileService, FulfillmentReturnsService, FulfillmentWaveService, FulfillmentAccountsService, FulfillmentInvoicesService, FulfillmentPackagingService, FulfillmentFiscalService, FulfillmentSefazService, FulfillmentDanfeService, FulfillmentLocationsService, FulfillmentCartsService, FulfillmentQzService],
   exports:     [FulfillmentService],
 })

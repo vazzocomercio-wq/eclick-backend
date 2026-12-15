@@ -16,6 +16,9 @@ import { FulfillmentDanfeService } from './fulfillment-danfe.service'
 import { FulfillmentLocationsService, type LocationType, type AddressScheme } from './fulfillment-locations.service'
 import { FulfillmentCartsService } from './fulfillment-carts.service'
 import { FulfillmentQzService } from './fulfillment-qz.service'
+import { PRINT_AGENT_PROVIDER, PRINT_AGENT_KEY } from './fulfillment-print-agent.controller'
+import { CredentialsService } from '../credentials/credentials.service'
+import { createHash, randomBytes } from 'node:crypto'
 import type { SeedItem, SourceType, FulfillmentSettings, DamageSeverity, DamageResolution, OperatorRole } from './fulfillment.types'
 
 interface ReqUserPayload { id: string; orgId: string | null }
@@ -40,6 +43,7 @@ export class FulfillmentController {
     private readonly locations: FulfillmentLocationsService,
     private readonly carts: FulfillmentCartsService,
     private readonly qz: FulfillmentQzService,
+    private readonly credentials: CredentialsService,
   ) {}
 
   private org(u: ReqUserPayload): string {
@@ -532,6 +536,16 @@ export class FulfillmentController {
 
   // QZ Tray: certificado público da org (instalado 1x no QZ do computador) e
   // assinatura de cada requisição — sem isso o QZ pede "Allow" a cada impressão
+  /** Gera (ou troca) o código do PROGRAMA DE IMPRESSÃO do computador da etiquetadora.
+   *  Mostrado UMA vez; o anterior deixa de valer. */
+  @Post('print-agent/codigo')
+  async printAgentCodigo(@ReqUser() u: ReqUserPayload) {
+    const orgId = this.org(u)
+    const segredo = randomBytes(32).toString('hex')
+    await this.credentials.saveCredential(orgId, u.id, PRINT_AGENT_PROVIDER, PRINT_AGENT_KEY, createHash('sha256').update(segredo).digest('hex'))
+    return { codigo: `eca_${orgId}_${segredo}` }
+  }
+
   @Get('qz/certificado')
   qzCertificado(@ReqUser() u: ReqUserPayload) {
     return this.qz.certificado(this.org(u), u.id).then((certificate) => ({ certificate }))
