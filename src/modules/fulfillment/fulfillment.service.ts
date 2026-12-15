@@ -1287,6 +1287,15 @@ export class FulfillmentService {
     return { ok: true }
   }
 
+  /** Celular pede de novo (falhou ou ficou parado): o trabalho volta pra fila. */
+  async printJobReenviar(orgId: string, jobId: string) {
+    const { data } = await supabaseAdmin.from('fulfillment_print_jobs')
+      .update({ status: 'pending', claimed_at: null, error: null, created_at: new Date().toISOString() })
+      .eq('organization_id', orgId).eq('id', jobId).select('id').maybeSingle()
+    if (!data) throw new NotFoundException('Trabalho de impressão não encontrado.')
+    return { ok: true }
+  }
+
   /** Situação do trabalho (o celular acompanha até "impressa"). */
   async printJobStatus(orgId: string, jobId: string) {
     const { data } = await supabaseAdmin.from('fulfillment_print_jobs').select('id, status, error, printer, printed_at')

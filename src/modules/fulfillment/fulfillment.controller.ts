@@ -509,6 +509,10 @@ export class FulfillmentController {
   printJobStatus(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {
     return this.svc.printJobStatus(this.org(u), id)
   }
+  @Post('print-jobs/:id/reenviar')
+  printJobReenviar(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {
+    return this.svc.printJobReenviar(this.org(u), id)
+  }
   @Post('print-jobs/:id/resultado')
   printJobResultado(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { ok: boolean; erro?: string | null; impressora?: string | null }) {
     return this.svc.printJobResultado(this.org(u), id, { ok: body?.ok === true, erro: body?.erro ?? null, impressora: body?.impressora ?? null })
