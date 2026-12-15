@@ -1309,6 +1309,14 @@ export class FulfillmentService {
       if (r.reference && !c.refs.includes(r.reference)) c.refs.push(r.reference)
       porCaixa.set(k, c)
     }
+    // caixa com pedido ainda sem separar (carrinho ML) NÃO está pronta: a etiqueta
+    // ficaria travada em "falta separar" — some daqui até a bipagem fechar a caixa
+    const envios = [...porCaixa.keys()].filter((k) => !(data ?? []).some((r: any) => r.id === k))
+    if (envios.length) {
+      const { data: abertos } = await supabaseAdmin.from('fulfillment_orders').select('shipment_id')
+        .eq('organization_id', orgId).in('shipment_id', envios).in('status', ['received', 'picking', 'blocked'])
+      for (const r of (abertos ?? []) as Array<{ shipment_id: string }>) porCaixa.delete(r.shipment_id)
+    }
     return [...porCaixa.values()].map((c) => ({ ...c, reference: c.refs.length > 1 ? `${c.refs[0]} +${c.refs.length - 1}` : (c.refs[0] ?? c.foId.slice(0, 8)) }))
   }
 
