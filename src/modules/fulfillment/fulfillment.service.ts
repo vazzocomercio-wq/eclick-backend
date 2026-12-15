@@ -1220,14 +1220,79 @@ export class FulfillmentService {
     return { ok: true, id: (data as { id: string } | null)?.id, aiSuggested: aiSeverity ? { severity: aiSeverity, resolution: aiResolution, confidence: aiConfidence } : null }
   }
 
-  async printLabel(orgId: string, userId: string, fulfillmentOrderId: string, origem: 'conferencia' | 'bipagem' = 'conferencia') {
+  async printLabel(orgId: string, userId: string, fulfillmentOrderId: string, origem: 'conferencia' | 'bipagem' = 'conferencia', remoto = false) {
     // Modo teste (settings.test_mode): etiqueta de ML sai simulada, sem chamar a API
     // do ML — garante que nada é enviado à plataforma durante a fase de validação.
     const { testMode } = fluxoFiscal(await this.getSettings(orgId))
     const r = await this.registrarEtiqueta(orgId, userId, fulfillmentOrderId, { testMode, origem })
-    const pdfBase64 = r.format === 'PDF' && r.storagePath ? await this.labels.fileBase64(r.storagePath) : null
     const { storagePath: _sp, ...resposta } = r
+    // celular/app: não tem QZ Tray → a etiqueta vai pra FILA e o computador da
+    // etiquetadora (estação de impressão) imprime
+    if (remoto && r.format === 'PDF' && r.storagePath) {
+      const fo = await this.getFo(orgId, fulfillmentOrderId)
+      const { data: job, error } = await supabaseAdmin.from('fulfillment_print_jobs').insert({
+        organization_id: orgId, fulfillment_order_id: fulfillmentOrderId, reference: fo.reference,
+        storage_path: r.storagePath, tracking_code: (r as { trackingCode?: string | null }).trackingCode ?? null, created_by: userId,
+      }).select('id').maybeSingle()
+      if (error) throw new BadRequestException(`Não consegui mandar para a fila de impressão: ${error.message}`)
+      this.logger.log(`[print-jobs] enfileirada pedido=${fo.reference} job=${(job as { id: string } | null)?.id?.slice(0, 8)}`)
+      return { ...resposta, pdfBase64: null, jobId: (job as { id: string } | null)?.id ?? null, estacaoOnline: this.estacaoOnline(orgId) }
+    }
+    const pdfBase64 = r.format === 'PDF' && r.storagePath ? await this.labels.fileBase64(r.storagePath) : null
     return { ...resposta, pdfBase64 }
+  }
+
+  // ── Fila de impressão remota (celular → computador da etiquetadora) ──────
+  /** última vez que um computador-estação buscou trabalhos, por org */
+  private readonly ultimaEstacao = new Map<string, number>()
+  private estacaoOnline(orgId: string): boolean {
+    const t = this.ultimaEstacao.get(orgId)
+    return !!t && Date.now() - t < 30_000
+  }
+
+  /** Estação de impressão (computador com QZ Tray): pega os trabalhos pendentes já
+   *  com o PDF. Trabalho "imprimindo" parado há 2 min volta pra fila. */
+  async printJobsProximos(orgId: string) {
+    this.ultimaEstacao.set(orgId, Date.now())
+    const agora = new Date()
+    await supabaseAdmin.from('fulfillment_print_jobs').update({ status: 'pending', claimed_at: null })
+      .eq('organization_id', orgId).eq('status', 'printing').lt('claimed_at', new Date(agora.getTime() - 120_000).toISOString())
+    const { data: pend } = await supabaseAdmin.from('fulfillment_print_jobs').select('id')
+      .eq('organization_id', orgId).eq('status', 'pending').gte('created_at', new Date(agora.getTime() - 86400_000).toISOString())
+      .order('created_at', { ascending: true }).limit(5)
+    const ids = ((pend ?? []) as Array<{ id: string }>).map((j) => j.id)
+    if (!ids.length) return { jobs: [] }
+    const { data: pegos } = await supabaseAdmin.from('fulfillment_print_jobs')
+      .update({ status: 'printing', claimed_at: agora.toISOString() })
+      .eq('organization_id', orgId).eq('status', 'pending').in('id', ids)
+      .select('id, reference, storage_path, tracking_code, created_at')
+    const jobs = []
+    for (const j of (pegos ?? []) as Array<{ id: string; reference: string | null; storage_path: string; tracking_code: string | null; created_at: string }>) {
+      const pdfBase64 = await this.labels.fileBase64(j.storage_path)
+      if (!pdfBase64) {
+        await supabaseAdmin.from('fulfillment_print_jobs').update({ status: 'error', error: 'Arquivo da etiqueta não encontrado.' }).eq('id', j.id)
+        continue
+      }
+      jobs.push({ id: j.id, reference: j.reference, trackingCode: j.tracking_code, createdAt: j.created_at, pdfBase64 })
+    }
+    return { jobs }
+  }
+
+  async printJobResultado(orgId: string, jobId: string, body: { ok: boolean; erro?: string | null; impressora?: string | null }) {
+    await supabaseAdmin.from('fulfillment_print_jobs').update(body.ok
+      ? { status: 'done', printed_at: new Date().toISOString(), printer: body.impressora ?? null, error: null }
+      : { status: 'error', error: (body.erro ?? 'Falha na impressão').slice(0, 500), printer: body.impressora ?? null })
+      .eq('organization_id', orgId).eq('id', jobId)
+    if (!body.ok) this.logger.warn(`[print-jobs] job=${jobId.slice(0, 8)} falhou: ${body.erro}`)
+    return { ok: true }
+  }
+
+  /** Situação do trabalho (o celular acompanha até "impressa"). */
+  async printJobStatus(orgId: string, jobId: string) {
+    const { data } = await supabaseAdmin.from('fulfillment_print_jobs').select('id, status, error, printer, printed_at')
+      .eq('organization_id', orgId).eq('id', jobId).maybeSingle()
+    if (!data) throw new NotFoundException('Trabalho de impressão não encontrado.')
+    return { ...(data as Record<string, unknown>), estacaoOnline: this.estacaoOnline(orgId) }
   }
 
   /** NF-e do pedido ML pelo EMISSOR DO ML: pede a emissão (se ainda não houver) e

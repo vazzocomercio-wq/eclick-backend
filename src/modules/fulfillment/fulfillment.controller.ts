@@ -495,9 +495,23 @@ export class FulfillmentController {
 
   // ── Etiqueta ─────────────────────────────────────────────────────────
   @Post('shipment-labels/print')
-  printLabel(@ReqUser() u: ReqUserPayload, @Body() body: { fulfillmentOrderId: string; origem?: 'conferencia' | 'bipagem' }) {
+  printLabel(@ReqUser() u: ReqUserPayload, @Body() body: { fulfillmentOrderId: string; origem?: 'conferencia' | 'bipagem'; remoto?: boolean }) {
     if (!body?.fulfillmentOrderId) throw new BadRequestException('fulfillmentOrderId obrigatório.')
-    return this.svc.printLabel(this.org(u), u.id, body.fulfillmentOrderId, body.origem === 'bipagem' ? 'bipagem' : 'conferencia')
+    return this.svc.printLabel(this.org(u), u.id, body.fulfillmentOrderId, body.origem === 'bipagem' ? 'bipagem' : 'conferencia', body.remoto === true)
+  }
+
+  // ── Fila de impressão remota (celular → computador da etiquetadora) ──
+  @Get('print-jobs/proximos')
+  printJobsProximos(@ReqUser() u: ReqUserPayload) {
+    return this.svc.printJobsProximos(this.org(u))
+  }
+  @Get('print-jobs/:id')
+  printJobStatus(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {
+    return this.svc.printJobStatus(this.org(u), id)
+  }
+  @Post('print-jobs/:id/resultado')
+  printJobResultado(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { ok: boolean; erro?: string | null; impressora?: string | null }) {
+    return this.svc.printJobResultado(this.org(u), id, { ok: body?.ok === true, erro: body?.erro ?? null, impressora: body?.impressora ?? null })
   }
 
   // ── Etiquetas do dia (operação simples, sem bipar) ───────────────────
