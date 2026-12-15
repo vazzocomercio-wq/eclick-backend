@@ -481,6 +481,12 @@ export class FulfillmentController {
     return this.svc.romaneios(this.org(u), limit ? Number(limit) : 20)
   }
 
+  /** Pedidos ML separados esperando nota/etiqueta (aviso "etiqueta pronta"). */
+  @Get('nf-ml/aguardando')
+  notasMlAguardando(@ReqUser() u: ReqUserPayload, @Query('warehouse_id') warehouseId?: string) {
+    return this.svc.notasMlAguardandoEtiqueta(this.org(u), warehouseId)
+  }
+
   /** NF-e do pedido ML pelo emissor do ML: pede (se faltar) e devolve a situação. */
   @Post('orders/:id/nf-ml')
   notaMl(@ReqUser() u: ReqUserPayload, @Param('id') id: string) {

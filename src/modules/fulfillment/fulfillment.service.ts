@@ -1240,9 +1240,76 @@ export class FulfillmentService {
     if (fluxo.emissorNfMl !== 'mercadolivre') return { status: 'nao_se_aplica', motivo: 'Nota do ML configurada para o emissor do e-Click.' }
     if (fluxo.testMode) return { status: 'nao_se_aplica', motivo: 'Modo teste: nota não é emitida.' }
     const r = await this.labels.emitirNotaMl(orgId, fo)
+    await this.salvarNfMl(orgId, foId, r)
     // operator_actions tem CHECK fechado de action_type → registro vai pro log do servidor
     if (r.status !== 'pendente') this.logger.log(`[nf-ml] fo=${foId.slice(0, 8)} ${userId ? 'tela' : 'auto'} → ${r.status}${r.status === 'erro' ? ': ' + r.erro : ''}`)
     return r
+  }
+
+  /** Grava a situação da nota em TODOS os pedidos da mesma caixa (carrinho ML = 1 nota). */
+  private async salvarNfMl(orgId: string, foId: string, r: NotaMlStatus): Promise<void> {
+    if (r.status === 'nao_se_aplica') return
+    if (r.status === 'pendente' && r.situacao === 'nao_emitida') return
+    const ids = (await this.fosDoMesmoEnvio(orgId, foId)).map((f) => f.id)
+    await supabaseAdmin.from('fulfillment_orders').update({
+      nf_ml_status: r.status,
+      nf_ml_numero: r.status === 'autorizada' && r.numero != null ? String(r.numero) : null,
+      nf_ml_erro: r.status === 'erro' ? r.erro : null,
+      nf_ml_checked_at: new Date().toISOString(),
+    }).eq('organization_id', orgId).in('id', ids.length ? ids : [foId])
+  }
+
+  /** Rotina (cron): notas do ML que ficaram "em processamento" (instabilidade ML/SEFAZ)
+   *  depois que a tela da bipagem foi fechada. Só CONSULTA o ML — não emite nada.
+   *  Autorizada → o pedido aparece em "Etiqueta pronta para imprimir". */
+  async conferirNotasMlPendentes(orgId: string): Promise<{ conferidas: number; autorizadas: number }> {
+    const fluxo = fluxoFiscal(await this.getSettings(orgId))
+    if (fluxo.emissorNfMl !== 'mercadolivre' || fluxo.testMode) return { conferidas: 0, autorizadas: 0 }
+    const desde = new Date(Date.now() - 7 * 86400_000).toISOString()
+    const { data } = await supabaseAdmin.from('fulfillment_orders').select('*')
+      .eq('organization_id', orgId).eq('source_type', 'marketplace').eq('channel', 'mercadolivre')
+      .eq('status', 'packing').gte('updated_at', desde)
+      .or('nf_ml_status.is.null,nf_ml_status.eq.pendente,nf_ml_status.eq.erro')
+      .order('updated_at', { ascending: false }).limit(60)
+    const vistos = new Set<string>()
+    let conferidas = 0, autorizadas = 0
+    for (const fo of (data ?? []) as Array<Record<string, any>>) {
+      const chave = (fo.shipment_id as string | null) ?? (fo.id as string)
+      if (vistos.has(chave)) continue
+      vistos.add(chave)
+      try {
+        const r = await this.labels.emitirNotaMl(orgId, fo as any, { soConsultar: true })
+        await this.salvarNfMl(orgId, fo.id as string, r)
+        conferidas++
+        if (r.status === 'autorizada' && fo.nf_ml_status !== 'autorizada') {
+          autorizadas++
+          this.logger.log(`[nf-ml] conferência fo=${String(fo.id).slice(0, 8)} pedido=${fo.reference} → autorizada nº ${r.numero ?? '?'} (etiqueta pronta)`)
+        }
+      } catch (e) {
+        this.logger.warn(`[nf-ml] conferência fo=${String(fo.id).slice(0, 8)}: ${(e as Error).message}`)
+      }
+    }
+    return { conferidas, autorizadas }
+  }
+
+  /** Pedidos ML separados aguardando nota/etiqueta — 1 linha por caixa. */
+  async notasMlAguardandoEtiqueta(orgId: string, warehouseId?: string) {
+    let q = supabaseAdmin.from('fulfillment_orders')
+      .select('id, reference, customer, shipment_id, nf_ml_status, nf_ml_numero, nf_ml_erro, nf_ml_checked_at, platform_handling_deadline, sla_deadline')
+      .eq('organization_id', orgId).eq('source_type', 'marketplace').eq('channel', 'mercadolivre')
+      .eq('status', 'packing').not('nf_ml_status', 'is', null)
+      .gte('updated_at', new Date(Date.now() - 7 * 86400_000).toISOString())
+      .order('updated_at', { ascending: true }).limit(100)
+    if (warehouseId) q = q.eq('warehouse_id', warehouseId)
+    const { data } = await q
+    const porCaixa = new Map<string, { foId: string; refs: string[]; cliente: string | null; nfStatus: string; numero: string | null; erro: string | null; conferidaEm: string | null; prazo: string | null }>()
+    for (const r of (data ?? []) as Array<Record<string, any>>) {
+      const k = (r.shipment_id as string | null) ?? (r.id as string)
+      const c = porCaixa.get(k) ?? { foId: r.id, refs: [], cliente: r.customer?.name ?? null, nfStatus: r.nf_ml_status, numero: r.nf_ml_numero ?? null, erro: r.nf_ml_erro ?? null, conferidaEm: r.nf_ml_checked_at ?? null, prazo: r.platform_handling_deadline ?? r.sla_deadline ?? null }
+      if (r.reference && !c.refs.includes(r.reference)) c.refs.push(r.reference)
+      porCaixa.set(k, c)
+    }
+    return [...porCaixa.values()].map((c) => ({ ...c, reference: c.refs.length > 1 ? `${c.refs[0]} +${c.refs.length - 1}` : (c.refs[0] ?? c.foId.slice(0, 8)) }))
   }
 
   /** Separação terminou (todos os itens bipados) → já pede a NF ao ML em segundo
