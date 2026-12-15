@@ -818,6 +818,10 @@ export class FulfillmentService {
     // Fila inteligente: reordena por urgência de SLA + agrupa mesmo SKU (batch picking)
     const s = await this.getSettings(orgId)
     if (s.ai_smart_queue_enabled) tasks = smartSortPickTasks(tasks)
+    // Carrinho do ML: pedidos do MESMO envio (mesma caixa) que já foram bipados saem
+    // da fila acima — mas a caixa precisa mostrar o pacote INTEIRO, senão a lista
+    // diz "2 pedidos" quando são 3. Traz os itens já separados dos irmãos, marcados.
+    tasks = tasks.concat(await this.itensJaSeparadosDoPacote(orgId, tasks))
     const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
     const [refs, fotos, kits] = await Promise.all([
       this.foRefs(orgId, foIds),
@@ -827,6 +831,25 @@ export class FulfillmentService {
     return tasks
       .filter((t) => isFoVisible(refs.get(t.fulfillment_order_id as string)))
       .map((t) => ({ ...t, image_url: fotos.get(t.sku as string) ?? null, components: kits.get(t.sku as string) ?? null, order: refs.get(t.fulfillment_order_id as string) ?? null }))
+  }
+
+  /** Itens já bipados dos outros pedidos do mesmo envio (carrinho ML) que ainda está na fila. */
+  private async itensJaSeparadosDoPacote(orgId: string, tasks: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>> {
+    const foIds = [...new Set(tasks.map((t) => t.fulfillment_order_id as string))]
+    if (!foIds.length) return []
+    const { data: fos } = await supabaseAdmin.from('fulfillment_orders').select('shipment_id')
+      .eq('organization_id', orgId).in('id', foIds).not('shipment_id', 'is', null)
+    const envios = [...new Set(((fos ?? []) as Array<{ shipment_id: string }>).map((f) => f.shipment_id))]
+    if (!envios.length) return []
+    const { data: irmaos } = await supabaseAdmin.from('fulfillment_orders').select('id')
+      .eq('organization_id', orgId).in('shipment_id', envios)
+      .not('status', 'in', '(cancelled,shipped,delivered)')
+    const extra = ((irmaos ?? []) as Array<{ id: string }>).map((f) => f.id).filter((id) => !foIds.includes(id))
+    if (!extra.length) return []
+    const { data } = await supabaseAdmin.from('pick_tasks')
+      .select('id, fulfillment_order_id, sku, title, expected_qty, picked_qty, expected_barcode, status, priority, sla_deadline, warehouse_id, location_id, location_code, location_seq, staged_at')
+      .eq('organization_id', orgId).in('fulfillment_order_id', extra).eq('status', 'picked')
+    return (data ?? []) as Array<Record<string, unknown>>
   }
 
   /** Pedidos FULL do Mercado Livre (logística 'fulfillment') — só ACOMPANHAMENTO.
