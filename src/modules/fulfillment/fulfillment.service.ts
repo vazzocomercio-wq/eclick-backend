@@ -710,6 +710,27 @@ export class FulfillmentService {
     return map
   }
 
+  /** Código do operador impresso na etiqueta (quem fez a operação). O do CD do
+   *  pedido; sem cadastro/código (ou falha na leitura) → null: a etiqueta sai sem. */
+  private async codigoOperador(orgId: string, userId: string, foId: string): Promise<string | null> {
+    const [{ data: fo }, { data: ops }] = await Promise.all([
+      supabaseAdmin.from('fulfillment_orders').select('warehouse_id').eq('organization_id', orgId).eq('id', foId).maybeSingle(),
+      supabaseAdmin.from('warehouse_operators').select('warehouse_id, operator_code')
+        .eq('organization_id', orgId).eq('user_id', userId).eq('is_active', true),
+    ])
+    const wid = (fo as { warehouse_id: string } | null)?.warehouse_id
+    const list = (ops ?? []) as Array<{ warehouse_id: string; operator_code: string | null }>
+    return list.find((o) => o.warehouse_id === wid)?.operator_code ?? null
+  }
+
+  /** Normaliza o código: maiúsculas, 1–10 letras/números/hífen. Vazio = sem código. */
+  private normalizarCodigo(v: string | null | undefined): string | null {
+    const c = String(v ?? '').trim().toUpperCase()
+    if (!c) return null
+    if (!/^[A-Z0-9-]{1,10}$/.test(c)) throw new BadRequestException('Código do operador: use até 10 letras, números ou hífen.')
+    return c
+  }
+
   /** Membros da org (pra o supervisor escolher quem vira operador). */
   async listOrgMembers(orgId: string) {
     const { data } = await supabaseAdmin
@@ -741,14 +762,18 @@ export class FulfillmentService {
     return { ok: true, id: (data as { id: string } | null)?.id }
   }
 
-  async updateOperator(orgId: string, supervisorId: string, id: string, patch: { role?: OperatorRole; is_active?: boolean }) {
+  async updateOperator(orgId: string, supervisorId: string, id: string, patch: { role?: OperatorRole; is_active?: boolean; operator_code?: string | null }) {
     const { data: op } = await supabaseAdmin.from('warehouse_operators').select('warehouse_id').eq('id', id).eq('organization_id', orgId).maybeSingle()
     if (!op) throw new NotFoundException('Operador não encontrado.')
     await this.assertCan(orgId, supervisorId, (op as { warehouse_id: string }).warehouse_id, 'supervise')
     const row: Record<string, unknown> = {}
     if (patch.role !== undefined) row.role = patch.role
     if (patch.is_active !== undefined) row.is_active = patch.is_active
-    if (Object.keys(row).length > 0) await supabaseAdmin.from('warehouse_operators').update(row).eq('id', id).eq('organization_id', orgId)
+    if (patch.operator_code !== undefined) row.operator_code = this.normalizarCodigo(patch.operator_code)
+    if (Object.keys(row).length > 0) {
+      const { error } = await supabaseAdmin.from('warehouse_operators').update(row).eq('id', id).eq('organization_id', orgId)
+      if (error) throw new BadRequestException(error.code === '23505' ? `O código ${row.operator_code} já é de outro operador deste CD.` : `Erro ao salvar operador: ${error.message}`)
+    }
     return { ok: true }
   }
 
@@ -1536,7 +1561,10 @@ export class FulfillmentService {
     // Loja própria/B2B ainda não têm emissão no e-Click (a fila fiscal só lê `orders`
     // de marketplace) — travar aqui impediria o despacho, então não trava.
     if (exigirNota && !ehMl && fo.source_type === 'marketplace') await this.exigirNotaPropria(orgId, fulfillmentOrderId, separado)
-    const result: LabelResult = await this.labels.generate(orgId, fo, items, { testMode: opts.testMode, exigirNota: exigirNota && ehMl, separado: ehMl ? separado : undefined })
+    // impressos na etiqueta: nº dos pedidos do envio + código de quem fez a operação
+    const pedidos = ehMl ? (await this.fosDoMesmoEnvio(orgId, fulfillmentOrderId)).map((g) => String(g.reference ?? '')).filter((r) => /^\d+$/.test(r)) : undefined
+    const operador = await this.codigoOperador(orgId, userId, fulfillmentOrderId)
+    const result: LabelResult = await this.labels.generate(orgId, fo, items, { testMode: opts.testMode, exigirNota: exigirNota && ehMl, separado: ehMl ? separado : undefined, pedidos, operador })
     // nota do emissor do ML fica no histórico da etiqueta — NÃO vai pra
     // fulfillment_invoices (lá ela ganharia botão de cancelar pela SEFAZ do e-Click)
     const notaLog = result.nota ? { chave: result.nota.chave, numero: result.nota.numero, serie: result.nota.serie, emissor: 'mercadolivre', conferencia: separado ? 'match' : 'not_checked' } : undefined
@@ -1571,7 +1599,7 @@ export class FulfillmentService {
       await supabaseAdmin.from('fulfillment_orders').update({ status: 'shipped' }).in('id', idsPacote).eq('organization_id', orgId)
       await supabaseAdmin.from('pack_tasks').update({ status: 'shipped', shipped_at: new Date().toISOString() }).in('fulfillment_order_id', idsPacote).eq('organization_id', orgId)
     }
-    await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem, nota: notaLog } })
+    await this.log(orgId, userId, 'label_printed', { fulfillmentOrderId, payload: { format: result.format, tracking: result.trackingCode, origem: opts.origem, nota: notaLog, operador: operador ?? undefined } })
 
     const signedUrl = await this.labels.signedUrl(result.storagePath, 600)
     return { ok: true, managed: false, id: (data as { id: string } | null)?.id, format: result.format, trackingCode: result.trackingCode, labelUrl: signedUrl, message: null as string | null, storagePath: result.storagePath }
