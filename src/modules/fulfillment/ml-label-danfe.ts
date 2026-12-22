@@ -1,4 +1,4 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib'
+import { PDFDocument, StandardFonts, degrees, rgb, type PDFFont, type PDFPage } from 'pdf-lib'
 
 /**
  * ETIQUETA ÚNICA do Mercado Livre: etiqueta de envio + DANFE simplificado no
@@ -29,6 +29,16 @@ export interface DanfeSimplificado {
   emitenteUf: string
   destinatarioNome: string
   destinatarioUf: string
+}
+
+/** Dados NOSSOS acrescentados à etiqueta (fora da área da etiqueta do ML). */
+export interface ExtrasEtiqueta {
+  /** nº(s) do pedido na plataforma — carrinho pode juntar vários no mesmo envio */
+  pedidos?: string[]
+  /** nº da venda/pacote (pack_id): é o "Venda #" que o painel do ML mostra */
+  pacote?: string | null
+  /** código de quem fez a operação — vertical, na margem lateral */
+  operador?: string | null
 }
 
 const MM = 72 / 25.4
@@ -84,8 +94,17 @@ function winAnsi(s: string): string {
   })
 }
 
+/** Linha do pedido: "Pedido Mercado Livre: 2000…  ·  Venda 2000…". Vazio = sem linha. */
+export function linhaPedido(e: ExtrasEtiqueta): string {
+  const ids = [...new Set((e.pedidos ?? []).map((p) => String(p ?? '').trim()).filter(Boolean))]
+  if (!ids.length) return ''
+  const lista = ids.slice(0, 3).join(', ') + (ids.length > 3 ? ` +${ids.length - 3}` : '')
+  const venda = e.pacote && !ids.includes(String(e.pacote)) ? `  ·  Venda ${e.pacote}` : ''
+  return `${ids.length > 1 ? 'Pedidos' : 'Pedido'} Mercado Livre: ${lista}${venda}`
+}
+
 /** Junta a 1ª página do PDF do ML (etiqueta) com o DANFE no rodapé. */
-export async function etiquetaComDanfe(pdfMl: Buffer | Uint8Array, d: DanfeSimplificado): Promise<Buffer> {
+export async function etiquetaComDanfe(pdfMl: Buffer | Uint8Array, d: DanfeSimplificado, extras: ExtrasEtiqueta = {}): Promise<Buffer> {
   if (!chaveNfeValida(d.chave)) throw new Error(`chave NF-e inválida: ${d.chave}`)
   const out = await PDFDocument.create()
   const [etiqueta] = await out.embedPdf(pdfMl, [0])
@@ -122,7 +141,24 @@ export async function etiquetaComDanfe(pdfMl: Buffer | Uint8Array, d: DanfeSimpl
   linha(`Protocolo de autorização: ${d.protocolo}`, 5.4, helv, true)
   linha(`Emitente: ${d.emitenteNome}  ·  CNPJ ${d.emitenteCnpj}  ·  IE ${d.emitenteIe}  ·  UF ${d.emitenteUf}`, 5.2, helv)
   linha(`Destinatário: ${d.destinatarioNome}  ·  UF ${d.destinatarioUf}`, 5.2, helv)
+  const pedido = linhaPedido(extras)
+  if (pedido) { topo += 0.4 * MM; linha(pedido, 6.4, bold) }
   if (topo > H - 0.8 * MM) throw new Error('rodapé DANFE estourou a etiqueta')
+
+  // 3) código do operador: vertical, na margem DIREITA — só no espaço que sobra
+  //    entre a página do ML reduzida e a borda da folha, nunca por cima dela
+  const operador = winAnsi(String(extras.operador ?? '').trim())
+  const margem = (W - lw) / 2
+  if (operador && margem >= 6 * MM) {
+    const txt = `OPERADOR ${operador}`
+    const maxLarg = alt - 20 * MM
+    let sz = 13
+    while (bold.widthOfTextAtSize(txt, sz) > maxLarg && sz > 6) sz -= 0.5
+    // girado 90°: a linha de base fica à direita das letras (altura da maiúscula ≈ 0,72 em)
+    const x = W - margem / 2 + (sz * 0.72) / 2
+    const y = RODAPE + (alt - bold.widthOfTextAtSize(txt, sz)) / 2
+    page.drawText(txt, { x, y, size: sz, font: bold, rotate: degrees(90) })
+  }
 
   out.setTitle(`Etiqueta + DANFE NF-e ${d.numero}`)
   return Buffer.from(await out.save())

@@ -340,7 +340,7 @@ export class FulfillmentController {
   }
 
   @Patch('operators/:id')
-  updateOperator(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { role?: OperatorRole; is_active?: boolean }) {
+  updateOperator(@ReqUser() u: ReqUserPayload, @Param('id') id: string, @Body() body: { role?: OperatorRole; is_active?: boolean; operator_code?: string | null }) {
     return this.svc.updateOperator(this.org(u), u.id, id, body ?? {})
   }
 

@@ -50,6 +50,10 @@ export interface LabelOpts {
   /** conferência fiscal: itens SEPARADOS (sku → qtd) contra os itens da nota.
    *  Ausente = não confere (tela de Etiquetas, que não passa pela separação). */
   separado?: Map<string, number>
+  /** pedidos do mesmo envio (carrinho) — vão impressos no rodapé da etiqueta */
+  pedidos?: string[]
+  /** código de quem fez a operação (warehouse_operators.operator_code) */
+  operador?: string | null
 }
 
 /** Normaliza SKU pra comparar nota × separado (mesma regra da conferência fiscal). */
@@ -105,7 +109,7 @@ export class FulfillmentLabelsService {
       // Modo teste: NÃO chama a API do ML (baixar a etiqueta real marca o envio como
       // "impresso" lá). Gera ZPL SIMULADO pra exercitar o fluxo sem mandar nada à plataforma.
       if (opts?.testMode) {
-        const zpl = await this.generateZplLabel(orgId, fo, items)
+        const zpl = await this.generateZplLabel(orgId, fo, items, opts.operador)
         return { ...zpl, note: 'TESTE — etiqueta simulada (modo teste: nada enviado ao Mercado Livre).' }
       }
       try {
@@ -119,7 +123,7 @@ export class FulfillmentLabelsService {
         throw e
       }
     }
-    return this.generateZplLabel(orgId, fo, items)
+    return this.generateZplLabel(orgId, fo, items, opts?.operador)
   }
 
   // ── Mercado Livre ──────────────────────────────────────────────────────
@@ -212,7 +216,11 @@ export class FulfillmentLabelsService {
     let buffer = Buffer.from(labelRes.data)
     if (danfe) {
       try {
-        buffer = await etiquetaComDanfe(buffer, danfe)
+        buffer = await etiquetaComDanfe(buffer, danfe, {
+          pedidos: [externalId, ...(opts.pedidos ?? [])],
+          pacote: orderRes.data?.pack_id ? String(orderRes.data.pack_id) : null,
+          operador: opts.operador,
+        })
       } catch (e) {
         this.logger.warn(`[labels] envio ${shipmentId}: DANFE não juntado (${(e as Error).message}) — etiqueta ML original`)
       }
@@ -304,12 +312,12 @@ export class FulfillmentLabelsService {
   }
 
   // ── Fallback ZPL (loja própria / b2b / erro ML) ─────────────────────────
-  private async generateZplLabel(orgId: string, fo: FulfillmentOrderRow, items: Array<{ sku: string; title?: string | null; qty: number }>): Promise<{
+  private async generateZplLabel(orgId: string, fo: FulfillmentOrderRow, items: Array<{ sku: string; title?: string | null; qty: number }>, operador?: string | null): Promise<{
     format: 'ZPL'; storagePath: string; trackingCode: null; marketplace: string
   }> {
     const customerName = String((fo.customer as { name?: string })?.name ?? 'Cliente')
     const ref = fo.reference ?? fo.source_id ?? fo.id.slice(0, 8)
-    const zpl = buildZpl({ ref, customerName, channel: fo.channel ?? fo.source_type, items })
+    const zpl = buildZpl({ ref, customerName, channel: fo.channel ?? fo.source_type, items, operador })
     const buffer = Buffer.from(zpl, 'utf8')
     const storagePath = `${orgId}/labels/${randomUUID()}.zpl`
     const { error } = await supabaseAdmin.storage
@@ -400,6 +408,7 @@ export interface MlShipmentStatus {
 function buildZpl(input: {
   ref: string; customerName: string; channel: string
   items: Array<{ sku: string; title?: string | null; qty: number }>
+  operador?: string | null
 }): string {
   const lines: string[] = []
   lines.push('^XA')
@@ -414,6 +423,8 @@ function buildZpl(input: {
   }
   // código de barras com a referência do pedido
   lines.push(`^FO40,${y + 20}^BY2^BCN,100,Y,N,N^FD${esc(input.ref)}^FS`)
+  // código do operador: vertical, na margem direita (100 mm = 800 pontos)
+  if (input.operador) lines.push(`^FO750,300^A0B,36,36^FDOPERADOR ${esc(input.operador)}^FS`)
   lines.push('^XZ')
   return lines.join('\n')
 }
