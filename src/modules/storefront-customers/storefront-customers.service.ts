@@ -56,13 +56,13 @@ const normalizeEmail = (raw: string): string => raw.trim().toLowerCase()
 
 // ── Password hashing (PBKDF2) ─────────────────────────────────────────
 
-function hashPassword(plain: string): string {
+export function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(32).toString('hex')
   const hash = crypto.pbkdf2Sync(plain, salt, 100_000, 64, 'sha512').toString('hex')
   return `pbkdf2$100000$${salt}$${hash}`
 }
 
-function verifyPassword(plain: string, stored: string): boolean {
+export function verifyPassword(plain: string, stored: string): boolean {
   const parts = stored.split('$')
   if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false
   const iterations = parseInt(parts[1], 10)
@@ -86,7 +86,7 @@ const b64url = (input: Buffer | string): string => {
   return b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-function signJwt(payload: Omit<JwtPayload, 'exp'>): string {
+export function signJwt(payload: Omit<JwtPayload, 'exp'> & Record<string, unknown>): string {
   const header  = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
   const body    = b64url(JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + JWT_TTL_SECONDS }))
   const data    = `${header}.${body}`
