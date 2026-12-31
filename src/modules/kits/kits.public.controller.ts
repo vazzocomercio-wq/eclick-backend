@@ -1,7 +1,7 @@
-import { Controller, Get, Param, Query, BadRequestException } from '@nestjs/common'
+import { Controller, Get, Param, Query } from '@nestjs/common'
 import { KitsService, type KitType } from './kits.service'
 import { Public } from '../../common/decorators/public.decorator'
-import { supabaseAdmin } from '../../common/supabase'
+import { orgDaLojaPrincipal } from '../store-config/loja'
 import { orgSemVendaConsumidor } from '../store-config/venda-consumidor'
 
 /**
@@ -25,8 +25,8 @@ export class KitsPublicController {
     @Query('types') types?: string,
     @Query('limit') limit?: string,
   ) {
-    const orgId = await resolveOrgBySlug(slug)
-    if (!orgId) throw new BadRequestException('Loja não encontrada')
+    const orgId = await orgDaLojaPrincipal(slug)
+    if (!orgId) return [] // loja fora do ar ou secundária: não tem kits
     if (await orgSemVendaConsumidor(orgId)) return []
     const kitTypes = types
       ? (types.split(',').map(s => s.trim()).filter(Boolean) as KitType[])
@@ -43,19 +43,9 @@ export class KitsPublicController {
     @Param('slug') slug: string,
     @Param('productId') productId: string,
   ) {
-    const orgId = await resolveOrgBySlug(slug)
-    if (!orgId) throw new BadRequestException('Loja não encontrada')
+    const orgId = await orgDaLojaPrincipal(slug)
+    if (!orgId) return [] // loja fora do ar ou secundária: não tem kits
     if (await orgSemVendaConsumidor(orgId)) return []
     return this.svc.listPublicForProduct(orgId, productId)
   }
-}
-
-async function resolveOrgBySlug(slug: string): Promise<string | null> {
-  const { data } = await supabaseAdmin
-    .from('store_config')
-    .select('organization_id')
-    .eq('store_slug', slug)
-    .eq('status', 'active')
-    .maybeSingle()
-  return (data?.organization_id as string) ?? null
 }

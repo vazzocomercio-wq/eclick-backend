@@ -7,7 +7,7 @@ import { SupabaseAuthGuard } from '../../common/guards/supabase-auth.guard'
 import { ReqUser } from '../../common/decorators/user.decorator'
 import { Public } from '../../common/decorators/public.decorator'
 import { supabaseAdmin } from '../../common/supabase'
-import { orgSemVendaConsumidor } from '../store-config/venda-consumidor'
+import { vendaConsumidorDesligada } from '../store-config/venda-consumidor'
 import { RequirePermission, RequirePermissionGuard } from '../rbac'
 
 interface ReqUserPayload { id: string; orgId: string | null }
@@ -60,20 +60,20 @@ export class StorefrontVariantsPublicController {
   @Get('by-slug/:slug/products/:productId/variants')
   @Public()
   async publicList(@Param('slug') slug: string, @Param('productId') productId: string) {
-    const orgId = await resolveOrgBySlug(slug)
-    if (!orgId) throw new BadRequestException('Loja não encontrada')
-    const variantes = await this.svc.publicListForBase(orgId, productId)
-    if (!(await orgSemVendaConsumidor(orgId))) return variantes
+    const loja = await lojaPorSlug(slug)
+    if (!loja) throw new BadRequestException('Loja não encontrada')
+    const variantes = await this.svc.publicListForBase(loja.organization_id as string, productId)
+    if (!vendaConsumidorDesligada(loja)) return variantes
     return variantes.map(v => ({ ...v, price: 0 })) // 0 = a loja não mostra preço
   }
 }
 
-async function resolveOrgBySlug(slug: string): Promise<string | null> {
+async function lojaPorSlug(slug: string): Promise<Record<string, unknown> | null> {
   const { data } = await supabaseAdmin
     .from('store_config')
-    .select('organization_id')
+    .select('organization_id, consumer_sales')
     .eq('store_slug', slug)
     .eq('status', 'active')
     .maybeSingle()
-  return (data?.organization_id as string) ?? null
+  return data ?? null
 }

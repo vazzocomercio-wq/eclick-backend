@@ -87,6 +87,7 @@ export class StorefrontEventsService {
       .select('organization_id, store_name')
       .eq('store_slug', input.slug)
       .eq('status', 'active')
+      .eq('is_primary', true) // lembrete de carrinho é da principal
       .maybeSingle()
     if (!store) return { sent: false, reason: 'store_not_found' }
     const { organization_id, store_name } = store as { organization_id: string; store_name: string }

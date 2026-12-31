@@ -1,12 +1,13 @@
 import {
-  Controller, Get, Post, Patch, Body, Param, Query,
-  UseGuards, BadRequestException,
+  Controller, Get, Post, Put, Patch, Delete, Body, Param, Query,
+  UseGuards, BadRequestException, ParseUUIDPipe,
 } from '@nestjs/common'
-import { StoreConfigService, THEME_PRESETS, type StoreConfig } from './store-config.service'
+import { StoreConfigService, THEME_PRESETS, lojaSecundaria, type StoreConfig } from './store-config.service'
 import { SupabaseAuthGuard } from '../../common/guards/supabase-auth.guard'
 import { Public } from '../../common/decorators/public.decorator'
 import { ReqUser } from '../../common/decorators/user.decorator'
 import { RequirePermission, RequirePermissionGuard } from '../rbac'
+import { LojaSelecionada } from './loja'
 import { semPreco, vendaConsumidorDesligada } from './venda-consumidor'
 
 interface ReqUserPayload { id: string; orgId: string | null }
@@ -34,9 +35,9 @@ export class StoreConfigController {
 
   @Get()
   @RequirePermission('store.view')
-  get(@ReqUser() u: ReqUserPayload) {
+  get(@ReqUser() u: ReqUserPayload, @LojaSelecionada() loja: string | undefined) {
     if (!u.orgId) throw new BadRequestException('orgId ausente')
-    return this.svc.get(u.orgId)
+    return this.svc.get(u.orgId, loja)
   }
 
   @Post()
@@ -49,16 +50,16 @@ export class StoreConfigController {
 
   @Patch()
   @RequirePermission('store.update')
-  update(@ReqUser() u: ReqUserPayload, @Body() body: Partial<StoreConfig>) {
+  update(@ReqUser() u: ReqUserPayload, @LojaSelecionada() loja: string | undefined, @Body() body: Partial<StoreConfig>) {
     if (!u.orgId) throw new BadRequestException('orgId ausente')
-    return this.svc.update(u.orgId, body)
+    return this.svc.update(u.orgId, body, loja)
   }
 
   @Post('verify-domain')
   @RequirePermission('store.update')
-  verifyDomain(@ReqUser() u: ReqUserPayload) {
+  verifyDomain(@ReqUser() u: ReqUserPayload, @LojaSelecionada() loja: string | undefined) {
     if (!u.orgId) throw new BadRequestException('orgId ausente')
-    return this.svc.verifyDomain(u.orgId)
+    return this.svc.verifyDomain(u.orgId, loja)
   }
 
   @Get('theme-presets')
@@ -70,9 +71,9 @@ export class StoreConfigController {
   /** GET /store/config/products-count → { visible } — contagem de produtos no ar na vitrine */
   @Get('products-count')
   @RequirePermission('store.view')
-  productsCount(@ReqUser() u: ReqUserPayload) {
+  productsCount(@ReqUser() u: ReqUserPayload, @LojaSelecionada() loja: string | undefined) {
     if (!u.orgId) throw new BadRequestException('orgId ausente')
-    return this.svc.countPublicProducts(u.orgId)
+    return this.svc.countPublicProducts(u.orgId, loja)
   }
 
   // ── Promoções por produto ─────────────────────────────────────────────
@@ -176,6 +177,67 @@ export class StoreConfigController {
   }
 }
 
+/**
+ * Lojas da organização. As rotas de `store/config` valem pra loja principal, a
+ * menos que o painel mande o cabeçalho `x-store-id`.
+ *
+ *   GET    /store/stores
+ *   POST   /store/stores                          { store_name, store_slug? }
+ *   GET    /store/stores/:id/products
+ *   PUT    /store/stores/:id/products             { items: [{ product_id, visible?, price? }] }
+ *   DELETE /store/stores/:id/products/:productId
+ */
+@Controller('store/stores')
+@UseGuards(SupabaseAuthGuard, RequirePermissionGuard)
+export class StoresController {
+  constructor(private readonly svc: StoreConfigService) {}
+
+  @Get()
+  @RequirePermission('store.view')
+  list(@ReqUser() u: ReqUserPayload) {
+    if (!u.orgId) throw new BadRequestException('orgId ausente')
+    return this.svc.listStores(u.orgId)
+  }
+
+  @Post()
+  @RequirePermission('store.update')
+  create(@ReqUser() u: ReqUserPayload, @Body() body: { store_name?: string; store_slug?: string }) {
+    if (!u.orgId) throw new BadRequestException('orgId ausente')
+    if (!body?.store_name?.trim()) throw new BadRequestException('Informe o nome da loja.')
+    return this.svc.createSecondary(u.orgId, { store_name: body.store_name, store_slug: body.store_slug })
+  }
+
+  @Get(':id/products')
+  @RequirePermission('store.view')
+  products(@ReqUser() u: ReqUserPayload, @Param('id', ParseUUIDPipe) id: string) {
+    if (!u.orgId) throw new BadRequestException('orgId ausente')
+    return this.svc.listStoreProducts(u.orgId, id)
+  }
+
+  @Put(':id/products')
+  @RequirePermission('store.update')
+  setProducts(
+    @ReqUser() u: ReqUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { items?: Array<{ product_id: string; visible?: boolean; price?: number | null }> },
+  ) {
+    if (!u.orgId) throw new BadRequestException('orgId ausente')
+    if (!Array.isArray(body?.items)) throw new BadRequestException('items[] obrigatório')
+    return this.svc.setStoreProducts(u.orgId, id, body.items)
+  }
+
+  @Delete(':id/products/:productId')
+  @RequirePermission('store.update')
+  removeProduct(
+    @ReqUser() u: ReqUserPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('productId', ParseUUIDPipe) productId: string,
+  ) {
+    if (!u.orgId) throw new BadRequestException('orgId ausente')
+    return this.svc.removeStoreProduct(u.orgId, id, productId)
+  }
+}
+
 @Controller('public/store')
 export class StorePublicController {
   constructor(private readonly svc: StoreConfigService) {}
@@ -219,7 +281,7 @@ export class StorePublicController {
       q,
       sort,
       onSale: onSaleRaw === 'true' || onSaleRaw === '1',
-    })
+    }, lojaSecundaria(config))
     return { config, products: vendaConsumidorDesligada(config) ? products.map(semPreco) : products }
   }
 
@@ -230,7 +292,7 @@ export class StorePublicController {
   async categories(@Param('slug') slug: string) {
     const config = await this.svc.getPublicBySlugOrDomain({ slug })
     if (!config) return { groups: [] }
-    return this.svc.listPublicCategories(config.organization_id)
+    return this.svc.listPublicCategories(config.organization_id, lojaSecundaria(config))
   }
 
   @Get(':slug/product/:productId')
@@ -238,7 +300,7 @@ export class StorePublicController {
   async product(@Param('slug') slug: string, @Param('productId') productId: string) {
     const config = await this.svc.getPublicBySlugOrDomain({ slug })
     if (!config) return { config: null, product: null }
-    const product = await this.svc.getPublicProduct(config.organization_id, productId)
+    const product = await this.svc.getPublicProduct(config.organization_id, productId, lojaSecundaria(config))
     return { config, product: product && vendaConsumidorDesligada(config) ? semPreco(product) : product }
   }
 }

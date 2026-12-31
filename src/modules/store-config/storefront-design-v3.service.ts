@@ -7,6 +7,7 @@ import {
   STOREFRONT_TEMPLATE_V3_MAP,
   DEFAULT_DESIGN_V3,
 } from './storefront-design-v3.templates'
+import { daLoja } from './loja'
 import { validateDesignV3 } from './storefront-design-v3.validator'
 
 /**
@@ -18,8 +19,8 @@ import { validateDesignV3 } from './storefront-design-v3.validator'
  *  - applyTemplate  → clona template (uuid novo) + salva
  *  - generateDesign → IA gera tema + home a partir de prompt do lojista
  *
- * Multi-tenant: toda operacao recebe orgId. store_config.organization_id
- * e UNIQUE (1 loja por org no MVP).
+ * Multi-tenant: toda operacao recebe orgId. `storeId` escolhe a loja da org
+ * (ausente = principal) — ver loja.ts.
  */
 @Injectable()
 export class StorefrontDesignV3Service {
@@ -28,12 +29,11 @@ export class StorefrontDesignV3Service {
   constructor(private readonly llm: LlmService) {}
 
   /** Le o design v3 da loja (DEFAULT_DESIGN_V3 se null). */
-  async getDesign(orgId: string): Promise<StorefrontDesignV3> {
-    const { data, error } = await supabaseAdmin
+  async getDesign(orgId: string, storeId?: string): Promise<StorefrontDesignV3> {
+    const { data, error } = await daLoja(supabaseAdmin
       .from('store_config')
       .select('design_v3')
-      .eq('organization_id', orgId)
-      .maybeSingle()
+      .eq('organization_id', orgId), storeId).maybeSingle()
     if (error) {
       this.logger.error(`[v3] getDesign org=${orgId} ${error.message}`)
       throw new BadRequestException('Falha ao carregar design da loja.')
@@ -43,12 +43,13 @@ export class StorefrontDesignV3Service {
   }
 
   /** Valida + salva design v3 em store_config.design_v3. */
-  async saveDesign(orgId: string, raw: unknown): Promise<StorefrontDesignV3> {
+  async saveDesign(orgId: string, raw: unknown, storeId?: string): Promise<StorefrontDesignV3> {
+    await this.lojaDoHistorico(orgId, storeId) // recusa loja de outra org em vez de salvar em nada
     const design = validateDesignV3(raw, DEFAULT_DESIGN_V3)
-    const { error } = await supabaseAdmin
+    const { error } = await daLoja(supabaseAdmin
       .from('store_config')
       .update({ design_v3: design as unknown as Record<string, unknown> })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId), storeId)
     if (error) {
       this.logger.error(`[v3] saveDesign org=${orgId} ${error.message}`)
       throw new BadRequestException('Falha ao salvar design da loja.')
@@ -58,14 +59,14 @@ export class StorefrontDesignV3Service {
   }
 
   /** Aplica template — clona e reescreve IDs com randomUUID. */
-  async applyTemplate(orgId: string, templateKey: string): Promise<StorefrontDesignV3> {
+  async applyTemplate(orgId: string, templateKey: string, storeId?: string): Promise<StorefrontDesignV3> {
     const template = STOREFRONT_TEMPLATE_V3_MAP[templateKey]
     if (!template) {
       throw new NotFoundException(`Template "${templateKey}" nao encontrado.`)
     }
     const cloned = cloneDesignWithFreshIds(template.design)
-    await this.snapshotCurrent(orgId, 'template_applied', `Template: ${template.label}`)
-    return this.saveDesign(orgId, cloned)
+    await this.snapshotCurrent(orgId, 'template_applied', `Template: ${template.label}`, storeId)
+    return this.saveDesign(orgId, cloned, storeId)
   }
 
   // ─ Versionamento (Fase E) ────────────────────────────────────
@@ -73,13 +74,15 @@ export class StorefrontDesignV3Service {
   /**
    * Lista as ultimas N versions (mais recentes primeiro).
    */
-  async listVersions(orgId: string, limit = 20): Promise<Array<{
+  async listVersions(orgId: string, storeId?: string, limit = 20): Promise<Array<{
     id: string; label: string | null; source: string; created_at: string
   }>> {
-    const { data, error } = await supabaseAdmin
+    const loja = await this.lojaDoHistorico(orgId, storeId)
+    const q = supabaseAdmin
       .from('store_design_versions')
       .select('id, label, source, created_at')
       .eq('organization_id', orgId)
+    const { data, error } = await (loja ? q.eq('store_id', loja) : q.is('store_id', null))
       .order('created_at', { ascending: false })
       .limit(Math.min(limit, 100))
     if (error) throw new BadRequestException(error.message)
@@ -91,12 +94,13 @@ export class StorefrontDesignV3Service {
    * Chamado antes de operacoes destrutivas (apply template, generate AI,
    * revert) pra permitir desfazer.
    */
-  async snapshotCurrent(orgId: string, source: 'manual_save' | 'ai_generated' | 'template_applied' | 'publish', label?: string): Promise<void> {
-    const current = await this.getDesign(orgId)
+  async snapshotCurrent(orgId: string, source: 'manual_save' | 'ai_generated' | 'template_applied' | 'publish', label?: string, storeId?: string): Promise<void> {
+    const current = await this.getDesign(orgId, storeId)
     const { error } = await supabaseAdmin
       .from('store_design_versions')
       .insert({
         organization_id: orgId,
+        store_id:        await this.lojaDoHistorico(orgId, storeId),
         design:          current as unknown as Record<string, unknown>,
         source,
         label:           label ?? null,
@@ -111,9 +115,9 @@ export class StorefrontDesignV3Service {
    * opcional. A vitrine ja serve o design_v3 atual (sem stage draft/
    * published separado neste MVP — toda mudanca ja vai pro ar).
    */
-  async publish(orgId: string, label?: string): Promise<StorefrontDesignV3> {
-    await this.snapshotCurrent(orgId, 'publish', label ?? `Publicado em ${new Date().toLocaleString('pt-BR')}`)
-    return this.getDesign(orgId)
+  async publish(orgId: string, label?: string, storeId?: string): Promise<StorefrontDesignV3> {
+    await this.snapshotCurrent(orgId, 'publish', label ?? `Publicado em ${new Date().toLocaleString('pt-BR')}`, storeId)
+    return this.getDesign(orgId, storeId)
   }
 
   /**
@@ -121,17 +125,18 @@ export class StorefrontDesignV3Service {
    * store_config.design_v3, e cria snapshot do que foi sobrescrito
    * (pra poder reverter o revert).
    */
-  async revert(orgId: string, versionId: string): Promise<StorefrontDesignV3> {
-    const { data, error } = await supabaseAdmin
+  async revert(orgId: string, versionId: string, storeId?: string): Promise<StorefrontDesignV3> {
+    const loja = await this.lojaDoHistorico(orgId, storeId)
+    const q = supabaseAdmin
       .from('store_design_versions')
       .select('design, label')
       .eq('organization_id', orgId)
       .eq('id', versionId)
-      .maybeSingle()
+    const { data, error } = await (loja ? q.eq('store_id', loja) : q.is('store_id', null)).maybeSingle()
     if (error) throw new BadRequestException(error.message)
     if (!data) throw new NotFoundException('Versão não encontrada.')
-    await this.snapshotCurrent(orgId, 'manual_save', `Antes do revert ${new Date().toLocaleString('pt-BR')}`)
-    return this.saveDesign(orgId, (data as { design: unknown }).design)
+    await this.snapshotCurrent(orgId, 'manual_save', `Antes do revert ${new Date().toLocaleString('pt-BR')}`, storeId)
+    return this.saveDesign(orgId, (data as { design: unknown }).design, storeId)
   }
 
   /**
@@ -143,7 +148,7 @@ export class StorefrontDesignV3Service {
    *
    * `templateKey` opcional pra escolher template base (em vez do DEFAULT).
    */
-  async generateDesign(orgId: string, input: { prompt: string; templateKey?: string }): Promise<StorefrontDesignV3> {
+  async generateDesign(orgId: string, input: { prompt: string; templateKey?: string }, storeId?: string): Promise<StorefrontDesignV3> {
     const prompt = (input.prompt ?? '').trim()
     if (prompt.length < 3) {
       throw new BadRequestException('Descreva como você quer a loja (pelo menos algumas palavras).')
@@ -151,7 +156,7 @@ export class StorefrontDesignV3Service {
 
     const baseTpl = input.templateKey ? STOREFRONT_TEMPLATE_V3_MAP[input.templateKey] : undefined
     const base = baseTpl?.design ?? DEFAULT_DESIGN_V3
-    const storeName = await this.loadStoreName(orgId)
+    const storeName = await this.loadStoreName(orgId, storeId)
 
     const userPrompt = [
       `Loja: "${storeName}"`,
@@ -204,15 +209,24 @@ export class StorefrontDesignV3Service {
     }
     // Reescreve IDs (IA pode emitir IDs duplicados/colidir com outras lojas).
     const fresh = cloneDesignWithFreshIds(merged)
-    return this.saveDesign(orgId, fresh)
+    return this.saveDesign(orgId, fresh, storeId)
   }
 
-  private async loadStoreName(orgId: string): Promise<string> {
+  /** No histórico, store_id NULL = loja principal (inclui o que é anterior às lojas). */
+  private async lojaDoHistorico(orgId: string, storeId?: string): Promise<string | null> {
+    if (!storeId) return null
     const { data } = await supabaseAdmin
+      .from('store_config').select('is_primary')
+      .eq('organization_id', orgId).eq('id', storeId).maybeSingle()
+    if (!data) throw new NotFoundException('Loja não encontrada.')
+    return data.is_primary ? null : storeId
+  }
+
+  private async loadStoreName(orgId: string, storeId?: string): Promise<string> {
+    const { data } = await daLoja(supabaseAdmin
       .from('store_config')
       .select('store_name')
-      .eq('organization_id', orgId)
-      .maybeSingle()
+      .eq('organization_id', orgId), storeId).maybeSingle()
     if (!data) {
       throw new BadRequestException('Configure sua loja primeiro em Config da Loja.')
     }

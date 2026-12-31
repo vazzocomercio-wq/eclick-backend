@@ -65,6 +65,7 @@ export class BonusPublicController {
       .select('organization_id')
       .eq('store_slug', slug)
       .eq('status', 'active')
+      .eq('is_primary', true)
       .maybeSingle()
     if (!data) return { applied: [] }
     return { applied: await this.svc.evaluateCart(data.organization_id as string, body.lines) }
@@ -80,6 +81,7 @@ export class BonusPublicController {
       .select('organization_id')
       .eq('store_slug', slug)
       .eq('status', 'active')
+      .eq('is_primary', true)
       .maybeSingle()
     if (!data) return { rules: [] }
     const all = await this.svc.list(data.organization_id as string)

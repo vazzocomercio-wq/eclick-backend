@@ -96,7 +96,7 @@ export class CartRecoveryService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('cart_recovery_settings')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     const raw = (data?.cart_recovery_settings ?? {}) as Partial<CartRecoverySettings>
     return { ...DEFAULT_SETTINGS, ...raw }
@@ -115,7 +115,7 @@ export class CartRecoveryService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ cart_recovery_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return next
   }
@@ -151,6 +151,7 @@ export class CartRecoveryService {
       .select('organization_id')
       .eq('store_slug', input.slug)
       .eq('status', 'active')
+      .eq('is_primary', true)
       .maybeSingle()
     if (!store) return { tracked: false, reason: 'store_not_found' }
     const orgId = (store as { organization_id: string }).organization_id
@@ -198,6 +199,7 @@ export class CartRecoveryService {
       .from('store_config')
       .select('organization_id')
       .eq('store_slug', slug)
+      .eq('is_primary', true)
       .maybeSingle()
     if (!store) return
     const existing = await this.findExisting((store as { organization_id: string }).organization_id, phone, email)
@@ -274,6 +276,7 @@ export class CartRecoveryService {
       .from('store_config')
       .select('organization_id, store_slug, store_name, cart_recovery_settings, public_url')
       .eq('status', 'active')
+      .eq('is_primary', true)
       .not('cart_recovery_settings', 'is', null)
 
     const enabledOrgs = ((configs ?? []) as Array<{
@@ -454,7 +457,7 @@ export class CartRecoveryService {
     const { data: storeRaw } = await supabaseAdmin
       .from('store_config')
       .select('store_name, store_slug, public_url')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     const store = (storeRaw ?? { store_name: '', store_slug: '', public_url: null }) as {
       store_name: string; store_slug: string; public_url: string | null

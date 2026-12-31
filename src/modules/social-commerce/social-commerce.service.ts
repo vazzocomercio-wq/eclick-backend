@@ -995,7 +995,7 @@ export class SocialCommerceService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('store_slug')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     const slug = (data?.store_slug as string | null) ?? null
     this.storeSlugCache.set(orgId, slug)

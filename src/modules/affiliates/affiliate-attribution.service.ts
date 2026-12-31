@@ -45,7 +45,7 @@ export class AffiliateAttributionService {
     // Resolve org pelo slug
     const { data: store } = await supabaseAdmin
       .from('store_config').select('organization_id, affiliate_settings')
-      .eq('store_slug', args.slug).eq('status', 'active').maybeSingle()
+      .eq('store_slug', args.slug).eq('status', 'active').eq('is_primary', true).maybeSingle()
     if (!store) return { tracked: false, reason: 'loja não encontrada' }
 
     const orgId = (store as { organization_id: string }).organization_id
@@ -179,7 +179,7 @@ export class AffiliateAttributionService {
   async approveExpiredCommissions(now = new Date()): Promise<{ approved: number; orgsScanned: number }> {
     // Pega settings de todas as orgs com programa enabled
     const { data: configs } = await supabaseAdmin
-      .from('store_config').select('organization_id, affiliate_settings')
+      .from('store_config').select('organization_id, affiliate_settings').eq('is_primary', true)
     const orgs = ((configs ?? []) as Array<{ organization_id: string; affiliate_settings: Record<string, unknown> | null }>)
       .filter(c => (c.affiliate_settings as { enabled?: boolean } | null)?.enabled)
 

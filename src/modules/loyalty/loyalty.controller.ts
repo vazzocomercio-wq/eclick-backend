@@ -131,6 +131,7 @@ export class LoyaltyPublicController {
       .select('organization_id')
       .eq('store_slug', slug)
       .eq('status', 'active')
+      .eq('is_primary', true)
       .maybeSingle()
     return (data?.organization_id as string) ?? null
   }

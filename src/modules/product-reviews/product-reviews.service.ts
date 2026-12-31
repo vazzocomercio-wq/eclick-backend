@@ -97,7 +97,7 @@ export class ProductReviewsService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('review_settings')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     const raw = (data?.review_settings ?? {}) as Partial<ReviewSettings>
     return { ...DEFAULT_SETTINGS, ...raw }
@@ -115,7 +115,7 @@ export class ProductReviewsService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ review_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return next
   }
@@ -500,6 +500,7 @@ export class ProductReviewsService {
       .from('store_config')
       .select('organization_id, store_slug, store_name, review_settings, public_url')
       .eq('status', 'active')
+      .eq('is_primary', true)
 
     const enabledOrgs = ((configs ?? []) as Array<{
       organization_id: string; store_slug: string; store_name: string

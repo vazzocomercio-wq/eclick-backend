@@ -147,7 +147,7 @@ export class AffiliatesService {
   async getSettings(orgId: string): Promise<AffiliateSettings> {
     const { data } = await supabaseAdmin
       .from('store_config').select('affiliate_settings')
-      .eq('organization_id', orgId).maybeSingle()
+      .eq('organization_id', orgId).eq('is_primary', true).maybeSingle()
     const raw = (data?.affiliate_settings as Partial<AffiliateSettings> | null) ?? {}
     return { ...DEFAULT_AFFILIATE_SETTINGS, ...raw }
   }
@@ -166,7 +166,7 @@ export class AffiliatesService {
     }
     const { error } = await supabaseAdmin
       .from('store_config').update({ affiliate_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return next
   }

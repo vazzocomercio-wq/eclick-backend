@@ -61,7 +61,7 @@ export class LoyaltyService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('loyalty_settings')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     const raw = (data?.loyalty_settings as Partial<LoyaltySettings> | null) ?? {}
     return { ...DEFAULT_LOYALTY_SETTINGS, ...raw }
@@ -77,7 +77,7 @@ export class LoyaltyService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ loyalty_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return next
   }

@@ -260,7 +260,7 @@ export class BannerGeneratorService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('store_name, design_v3, design')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     if (!data) return {}
     const row = data as { store_name?: string; design_v3?: { theme?: { colors?: { primary?: string; background?: string } } } | null; design?: { theme?: { colors?: { primary?: string; background?: string } } } | null }

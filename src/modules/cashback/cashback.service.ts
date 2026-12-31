@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common'
 import { supabaseAdmin } from '../../common/supabase'
+import { ehLojaSecundaria } from '../store-config/loja'
 import { allocateFifo } from './cashback.fifo'
 
 /** Cashback inteligente para Loja Própria.
@@ -65,7 +66,7 @@ export class CashbackService {
     const { data, error } = await supabaseAdmin
       .from('store_config')
       .select('cashback_settings')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     const raw = (data?.cashback_settings as Partial<CashbackSettings> | null) ?? {}
@@ -88,7 +89,7 @@ export class CashbackService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ cashback_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro ao salvar: ${error.message}`)
     return next
   }
@@ -468,6 +469,7 @@ export class CashbackService {
     const { data: orgs } = await supabaseAdmin
       .from('store_config')
       .select('organization_id, cashback_settings')
+      .eq('is_primary', true)
     const enabledOrgs = ((orgs ?? []) as Array<{ organization_id: string; cashback_settings: Partial<CashbackSettings> | null }>)
       .map(r => ({
         orgId:    r.organization_id,
@@ -478,6 +480,7 @@ export class CashbackService {
     if (enabledOrgs.length === 0) return { credited: 0, orgsScanned: 0 }
 
     let totalCredited = 0
+    const secundaria = new Map<string, boolean>()
     for (const { orgId, settings } of enabledOrgs) {
       try {
         // 2 modos suportados:
@@ -486,7 +489,7 @@ export class CashbackService {
         //  (idempotência via source_id na credit())
         const sb = supabaseAdmin
           .from('storefront_orders')
-          .select('id, total, customer, updated_at')
+          .select('id, total, customer, updated_at, store_slug')
           .eq('organization_id', orgId)
           .eq('status', 'paid')
           .order('updated_at', { ascending: true })
@@ -503,7 +506,10 @@ export class CashbackService {
         }
         const { data: paidOrders } = await qBuilder
 
-        for (const o of (paidOrders ?? []) as Array<{ id: string; total: number; customer: { email?: string } | null; updated_at: string }>) {
+        for (const o of (paidOrders ?? []) as Array<{ id: string; total: number; customer: { email?: string } | null; updated_at: string; store_slug: string | null }>) {
+          const slug = o.store_slug ?? ''
+          if (!secundaria.has(slug)) secundaria.set(slug, await ehLojaSecundaria(slug))
+          if (secundaria.get(slug)) continue // cashback é da loja principal
           const email = (o.customer?.email ?? '').trim().toLowerCase()
           if (!email) continue
           const totalCents = Math.round(Number(o.total ?? 0) * 100)
