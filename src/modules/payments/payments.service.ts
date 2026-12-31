@@ -1,6 +1,7 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common'
 import axios from 'axios'
 import { supabaseAdmin } from '../../common/supabase'
+import { ehLojaSecundaria } from '../store-config/loja'
 import { vendaConsumidorDesligada } from '../store-config/venda-consumidor'
 import { MercadoPagoService } from './mercado-pago.service'
 import { StripeService } from './stripe.service'
@@ -53,11 +54,22 @@ export class PaymentsService {
     private readonly capi:          MetaCapiService,
   ) {}
 
+  private async pedidoDeLojaSecundaria(orderId: string): Promise<boolean> {
+    const { data } = await supabaseAdmin
+      .from('storefront_orders').select('store_slug').eq('id', orderId).maybeSingle()
+    return ehLojaSecundaria(data?.store_slug as string | undefined)
+  }
+
   /** Hook de cashback — chamado dos dois webhooks quando o pedido vira
    *  'paid'. Lê email do customer + total do pedido, busca settings da
    *  org, e credita earnPct * total. Idempotente via source_id = orderId.
    *  Erro aqui NÃO derruba o webhook (cashback é feature opcional). */
   private async creditCashbackOnPaid(orderId: string): Promise<void> {
+    if (await this.pedidoDeLojaSecundaria(orderId)) {
+      // cashback, fidelidade, afiliado e carrinho são da principal; o aviso ao cliente não
+      void this.notifications.notifyOrderPaid(orderId)
+      return
+    }
     try {
       const { data: order } = await supabaseAdmin
         .from('storefront_orders')
@@ -169,7 +181,7 @@ export class PaymentsService {
   }
 
   /** Resolve org_id + custom_domain a partir do slug publico. */
-  private async resolveStore(slug: string): Promise<{ orgId: string; storeName: string; customDomain: string | null; consumidorDesligado: boolean }> {
+  private async resolveStore(slug: string): Promise<{ orgId: string; storeName: string; customDomain: string | null; consumidorDesligado: boolean; storeId: string; principal: boolean }> {
     const { data, error } = await supabaseAdmin
       .from('store_config')
       .select('*')
@@ -183,15 +195,20 @@ export class PaymentsService {
       storeName:    (data.store_name as string) ?? slug,
       customDomain: (data.custom_domain as string | null) ?? null,
       consumidorDesligado: vendaConsumidorDesligada(data),
+      storeId:      data.id as string,
+      principal:    data.is_primary !== false,
     }
   }
 
   /** Lê os produtos do carrinho do catalogo, retorna lista revalidada
    *  (preco do servidor, name do servidor, photo_url[0] como imagem).
    *  Itens fora do catalogo (ou sem estoque) sao removidos. */
-  private async revalidateItems(orgId: string, items: CheckoutItem[]): Promise<CheckoutItem[]> {
+  private async revalidateItems(loja: { orgId: string; storeId: string; principal: boolean }, items: CheckoutItem[]): Promise<CheckoutItem[]> {
+    const { orgId, principal } = loja
     const ids = [...new Set(items.map(i => i.productId))]
     if (ids.length === 0) return []
+    // Loja secundária: vale a vitrine (e o preço) dela, não a da principal.
+    const vitrine = principal ? null : await this.vitrineSecundaria(loja, ids)
     const { data, error } = await supabaseAdmin
       .from('products')
       .select('id, name, price, sale_price, sale_start_at, sale_end_at, photo_urls, stock, storefront_visible')
@@ -214,13 +231,14 @@ export class PaymentsService {
         const okEnd   = !ends   || nowMs <= Date.parse(ends)
         if (okStart && okEnd) effective = Number(sale)
       }
+      const naLoja = vitrine?.get(r.id as string)
       byId.set(r.id as string, {
         id:      r.id as string,
         name:    String(r.name ?? ''),
-        price:   effective,
+        price:   naLoja?.price ?? effective,
         photo:   Array.isArray(r.photo_urls) && r.photo_urls[0] ? String(r.photo_urls[0]) : null,
         stock:   Number(r.stock ?? 0),
-        visible: Boolean(r.storefront_visible),
+        visible: vitrine ? Boolean(naLoja) && Number(r.stock ?? 0) > 0 : Boolean(r.storefront_visible),
       })
     }
 
@@ -238,6 +256,9 @@ export class PaymentsService {
         kitId:     it.kitId,
       })
     }
+
+    // Kits e brindes são da loja principal.
+    if (!principal) return out
 
     // ── Desconto de kit ("Monte o ambiente") — server-authoritative ────
     // Aplica ANTES de bônus/cashback. Reescala o preço das linhas do kit pro
@@ -312,6 +333,16 @@ export class PaymentsService {
     }
 
     return out
+  }
+
+  /** Produtos visíveis numa loja secundária, com o preço próprio dela (se tiver). */
+  private async vitrineSecundaria(loja: { orgId: string; storeId: string }, ids: string[]): Promise<Map<string, { price: number | null }>> {
+    const { data, error } = await supabaseAdmin
+      .from('store_products').select('product_id, price')
+      .eq('organization_id', loja.orgId).eq('store_id', loja.storeId).eq('visible', true)
+      .in('product_id', ids)
+    if (error) throw new BadRequestException(`Erro ao validar produtos: ${error.message}`)
+    return new Map((data ?? []).map(r => [r.product_id as string, { price: r.price == null ? null : Number(r.price) }]))
   }
 
   /** Aplica o desconto dos kits ("Monte o ambiente") server-side. Pra cada
@@ -450,7 +481,7 @@ export class PaymentsService {
     if (store.consumidorDesligado) {
       throw new BadRequestException('Esta loja atende farms e revendedores. Fale com o atendimento para comprar.')
     }
-    const items = await this.revalidateItems(store.orgId, input.items)
+    const items = await this.revalidateItems(store, input.items)
     if (items.length === 0) throw new BadRequestException('Nenhum dos itens está disponível.')
 
     // ── Cupom (opt-in) — validado + aplicado SERVER-SIDE ─────────────
@@ -458,6 +489,10 @@ export class PaymentsService {
     // descontamos escalando as linhas (vale MP e Stripe — linhas positivas).
     // O used_count só incrementa no runPaidHooks (1ª transição p/ 'paid'),
     // respeitando usage_limit só em pedido efetivamente pago.
+    // Cupom, cashback e afiliado são programas da loja principal.
+    if (!store.principal && (input.couponCode?.trim() || (input.cashbackToUse ?? 0) > 0)) {
+      throw new BadRequestException('Cupom e cashback não valem nesta loja.')
+    }
     let couponCode: string | null = null
     let couponDiscountCents = 0
     if (input.couponCode?.trim()) {
@@ -508,7 +543,7 @@ export class PaymentsService {
 
     // Resolve affiliateCode → affiliateId (afiliado deve estar approved)
     let affiliateId: string | undefined
-    if (input.affiliateCode) {
+    if (input.affiliateCode && store.principal) {
       const code = input.affiliateCode.trim().toLowerCase()
       if (code) {
         const { data: aff } = await supabaseAdmin
@@ -1102,6 +1137,7 @@ export class PaymentsService {
   /** Quando pedido vira 'delivered' e a org tem earnDelay='after_delivery',
    *  credita o cashback agora (idempotente via source_id). */
   private async creditCashbackAfterDelivery(orderId: string): Promise<void> {
+    if (await this.pedidoDeLojaSecundaria(orderId)) return
     const { data: order } = await supabaseAdmin
       .from('storefront_orders')
       .select('organization_id, total, customer, status, shipping_status')

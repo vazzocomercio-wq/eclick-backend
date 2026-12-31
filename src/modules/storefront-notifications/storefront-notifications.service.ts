@@ -42,7 +42,7 @@ export class StorefrontNotificationsService {
       const phone = sanitizePhone(customer.phone)
       if (!phone) return
 
-      const storeName = await this.getStoreName(order.organization_id as string)
+      const storeName = await this.getStoreName(order.organization_id as string, order.store_slug as string)
       const itemCount = Array.isArray(order.items) ? (order.items as unknown[]).length : 0
       const total = Number(order.total ?? 0)
 
@@ -81,7 +81,7 @@ export class StorefrontNotificationsService {
       const phone = sanitizePhone(customer.phone)
       if (!phone) return
 
-      const storeName = await this.getStoreName(order.organization_id as string)
+      const storeName = await this.getStoreName(order.organization_id as string, order.store_slug as string)
       const lines = [
         `📦 Olá, ${customer.name ?? 'cliente'}!`,
         ``,
@@ -119,7 +119,7 @@ export class StorefrontNotificationsService {
       const phone = sanitizePhone(customer.phone)
       if (!phone) return
 
-      const storeName = await this.getStoreName(order.organization_id as string)
+      const storeName = await this.getStoreName(order.organization_id as string, order.store_slug as string)
 
       // Checa se ganhou cashback nesse pedido (consulta movements pelo source_id)
       const { data: earnMv } = await supabaseAdmin
@@ -220,10 +220,14 @@ export class StorefrontNotificationsService {
     }
   }
 
-  private async getStoreName(orgId: string): Promise<string> {
-    const { data } = await supabaseAdmin
-      .from('store_config').select('store_name')
-      .eq('organization_id', orgId).maybeSingle()
+  private async getStoreName(orgId: string, slug?: string | null): Promise<string> {
+    const lojas = () => supabaseAdmin.from('store_config').select('store_name').eq('organization_id', orgId)
+    if (slug) {
+      const { data } = await lojas().eq('store_slug', slug).maybeSingle()
+      if (data) return data.store_name as string
+    }
+    // pedido sem loja, ou o endereço da loja mudou depois da compra
+    const { data } = await lojas().eq('is_primary', true).maybeSingle()
     return (data?.store_name as string) ?? 'nossa loja'
   }
 }

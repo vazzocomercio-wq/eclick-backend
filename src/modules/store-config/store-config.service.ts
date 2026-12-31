@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common'
 import { supabaseAdmin } from '../../common/supabase'
+import { daLoja } from './loja'
 import { sanitizarConsumerSales, type ConsumerSales } from './venda-consumidor'
 import * as dns from 'node:dns/promises'
 import axios from 'axios'
@@ -69,6 +70,10 @@ export interface StoreConfig {
   payment_display_settings: PaymentDisplaySettings | null
   /** Venda ao consumidor final. NULL = ligada. */
   consumer_sales?:          ConsumerSales | null
+  /** Loja principal da org. As secundárias têm vitrine em store_products. */
+  is_primary:               boolean
+  /** Só secundária: mostra também produto sem estoque. */
+  show_out_of_stock:        boolean
   whatsapp_widget_enabled:  boolean
   whatsapp_number:          string | null
   ai_seller_widget_enabled: boolean
@@ -119,15 +124,10 @@ export class StoreConfigService {
   private readonly logger = new Logger(StoreConfigService.name)
 
   async getOrCreate(orgId: string, defaults: { store_name: string; store_slug?: string }): Promise<StoreConfig> {
-    const { data, error } = await supabaseAdmin
-      .from('store_config').select('*')
-      .eq('organization_id', orgId).maybeSingle()
-    if (error) throw new BadRequestException(`Erro: ${error.message}`)
-    if (data) return data as StoreConfig
+    const atual = await this.get(orgId)
+    if (atual) return atual
 
-    const slug = (defaults.store_slug ?? defaults.store_name)
-      .toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
-      .replace(/[^a-z0-9]+/g, '-').slice(0, 60)
+    const slug = slugify(defaults.store_slug ?? defaults.store_name)
 
     const { data: created, error: insErr } = await supabaseAdmin
       .from('store_config')
@@ -141,15 +141,100 @@ export class StoreConfigService {
     return created as StoreConfig
   }
 
-  async get(orgId: string): Promise<StoreConfig | null> {
-    const { data, error } = await supabaseAdmin
+  async get(orgId: string, storeId?: string): Promise<StoreConfig | null> {
+    const { data, error } = await daLoja(supabaseAdmin
       .from('store_config').select('*')
-      .eq('organization_id', orgId).maybeSingle()
+      .eq('organization_id', orgId), storeId).maybeSingle()
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return (data as StoreConfig) ?? null
   }
 
-  async update(orgId: string, patch: Partial<StoreConfig>): Promise<StoreConfig> {
+  /** Lojas da organização, principal primeiro. */
+  async listStores(orgId: string): Promise<Array<Pick<StoreConfig, 'id' | 'store_name' | 'store_slug' | 'status' | 'is_primary' | 'logo_url'>>> {
+    const { data, error } = await supabaseAdmin
+      .from('store_config').select('id, store_name, store_slug, status, is_primary, logo_url')
+      .eq('organization_id', orgId)
+      .order('is_primary', { ascending: false }).order('created_at', { ascending: true })
+    if (error) throw new BadRequestException(`Erro: ${error.message}`)
+    return data ?? []
+  }
+
+  /** Cria uma loja secundária. Nasce fora do ar (`setup`) e com a vitrine vazia. */
+  async createSecondary(orgId: string, input: { store_name: string; store_slug?: string }): Promise<StoreConfig> {
+    if (!(await this.get(orgId))) throw new BadRequestException('Crie a loja principal primeiro.')
+    const store_slug = slugify(input.store_slug ?? input.store_name)
+    if (!store_slug) throw new BadRequestException('Escolha um endereço com letras ou números.')
+    const { data, error } = await supabaseAdmin
+      .from('store_config')
+      .insert({ organization_id: orgId, store_name: input.store_name.trim(), store_slug, is_primary: false })
+      .select('*').maybeSingle()
+    if (error?.code === '23505') throw new BadRequestException(`O endereço "${store_slug}" já está em uso.`)
+    if (error || !data) throw new BadRequestException(`Erro ao criar: ${error?.message}`)
+    return data as StoreConfig
+  }
+
+  private async secundaria(orgId: string, storeId: string): Promise<StoreConfig> {
+    const loja = await this.get(orgId, storeId)
+    if (!loja) throw new NotFoundException('Loja não encontrada.')
+    if (loja.is_primary) throw new BadRequestException('Na loja principal, use "Visível na loja" no cadastro do produto.')
+    return loja
+  }
+
+  /** Produtos que estão na vitrine de uma loja secundária. */
+  async listStoreProducts(orgId: string, storeId: string): Promise<Array<Record<string, unknown>>> {
+    await this.secundaria(orgId, storeId)
+    const { data, error } = await supabaseAdmin
+      .from('store_products')
+      .select('product_id, visible, price, products!inner(name, sku, photo_urls, stock, price)')
+      .eq('organization_id', orgId).eq('store_id', storeId)
+      .order('created_at', { ascending: true }).limit(1000)
+    if (error) throw new BadRequestException(`Erro: ${error.message}`)
+    return (data ?? []) as unknown as Array<Record<string, unknown>>
+  }
+
+  /** Coloca ou atualiza produtos na loja secundária. `price` null = preço do produto. */
+  async setStoreProducts(
+    orgId: string, storeId: string,
+    items: Array<{ product_id: string; visible?: boolean; price?: number | null }>,
+  ): Promise<{ saved: number }> {
+    await this.secundaria(orgId, storeId)
+    const ids = [...new Set(items.map(i => i.product_id))]
+    if (ids.length === 0 || ids.length > 200) throw new BadRequestException('Envie de 1 a 200 produtos.')
+    if (items.some(i => i.price != null && !(Number(i.price) > 0))) throw new BadRequestException('Preço deve ser maior que zero.')
+    // produto tem de ser da mesma org
+    const { data: meus, error: e1 } = await supabaseAdmin
+      .from('products').select('id').eq('organization_id', orgId).in('id', ids)
+    if (e1) throw new BadRequestException(`Erro: ${e1.message}`)
+    if ((meus ?? []).length !== ids.length) throw new BadRequestException('Há produto que não é desta empresa.')
+    // o que não veio no pedido fica como está
+    const { data: antes, error: e2 } = await supabaseAdmin
+      .from('store_products').select('product_id, visible, price')
+      .eq('organization_id', orgId).eq('store_id', storeId).in('product_id', ids)
+    if (e2) throw new BadRequestException(`Erro: ${e2.message}`)
+    const old = new Map((antes ?? []).map(a => [a.product_id as string, a]))
+    const linhas = new Map(items.map(i => [i.product_id, {
+      store_id: storeId, product_id: i.product_id, organization_id: orgId,
+      visible:    i.visible ?? old.get(i.product_id)?.visible ?? true,
+      price:      i.price !== undefined ? i.price : old.get(i.product_id)?.price ?? null,
+      updated_at: new Date().toISOString(),
+    }]))
+    const { error } = await supabaseAdmin
+      .from('store_products').upsert([...linhas.values()], { onConflict: 'store_id,product_id' })
+    if (error) throw new BadRequestException(`Erro: ${error.message}`)
+    return { saved: linhas.size }
+  }
+
+  /** Tira o produto da loja secundária (o cadastro do produto não muda). */
+  async removeStoreProduct(orgId: string, storeId: string, productId: string): Promise<{ ok: true }> {
+    await this.secundaria(orgId, storeId)
+    const { error } = await supabaseAdmin
+      .from('store_products').delete()
+      .eq('organization_id', orgId).eq('store_id', storeId).eq('product_id', productId)
+    if (error) throw new BadRequestException(`Erro: ${error.message}`)
+    return { ok: true }
+  }
+
+  async update(orgId: string, patch: Partial<StoreConfig>, storeId?: string): Promise<StoreConfig> {
     const allowed: (keyof StoreConfig)[] = [
       'store_name', 'store_slug', 'store_description',
       'logo_url', 'favicon_url',
@@ -162,7 +247,7 @@ export class StoreConfigService {
       'payment_display_settings', 'consumer_sales',
       'whatsapp_widget_enabled', 'whatsapp_number',
       'ai_seller_widget_enabled', 'social_links', 'pages',
-      'status',
+      'status', 'show_out_of_stock',
     ]
     const safe: Record<string, unknown> = {}
     for (const k of allowed) if (k in patch) safe[k] = patch[k]
@@ -192,17 +277,17 @@ export class StoreConfigService {
       safe.ssl_status      = 'pending'
     }
 
-    const { data, error } = await supabaseAdmin
+    const { data, error } = await daLoja(supabaseAdmin
       .from('store_config').update(safe)
-      .eq('organization_id', orgId).select('*').maybeSingle()
+      .eq('organization_id', orgId), storeId).select('*').maybeSingle()
     if (error || !data) throw new BadRequestException(`Erro: ${error?.message ?? 'sem dados'}`)
     return data as StoreConfig
   }
 
   /** Verifica se o custom_domain aponta CNAME pra eclick.app.br ou subdomain
    *  configurado em STORE_DOMAIN_TARGET. Retorna verified status. */
-  async verifyDomain(orgId: string): Promise<{ verified: boolean; reason?: string; expected_target?: string }> {
-    const c = await this.get(orgId)
+  async verifyDomain(orgId: string, storeId?: string): Promise<{ verified: boolean; reason?: string; expected_target?: string }> {
+    const c = await this.get(orgId, storeId)
     if (!c) throw new NotFoundException('Config não encontrada')
     if (!c.custom_domain) {
       throw new BadRequestException('custom_domain não definido')
@@ -261,7 +346,7 @@ export class StoreConfigService {
       await supabaseAdmin
         .from('store_config')
         .update({ domain_verified: verified, ssl_status: verified ? 'active' : 'pending' })
-        .eq('organization_id', orgId)
+        .eq('organization_id', orgId).eq('id', c.id)
 
       if (verified) {
         return { verified: true, expected_target: expectedTarget }
@@ -293,6 +378,7 @@ export class StoreConfigService {
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     if (!data) return null
     const cfg = data as StoreConfig
+    if (!cfg.is_primary) return cfg // o catálogo do WhatsApp é o da loja principal
 
     // Lookup WhatsApp Catalog (1 query — ignora erro pra nao quebrar a vitrine)
     const { data: wa } = await supabaseAdmin
@@ -320,7 +406,7 @@ export class StoreConfigService {
    *  Retorna dados ricos pro frontend renderizar cards completos sem fazer
    *  fetch detalhado por item (marca, atributos basicos, descricao curta,
    *  estoque pra badge "esgotando", created_at pra badge "novidade", etc). */
-  async listPublicProducts(orgId: string, opts: { limit?: number; offset?: number; category?: string; categoryMlIds?: string[]; q?: string; sort?: 'newest' | 'bestsellers'; onSale?: boolean } = {}): Promise<Array<Record<string, unknown>>> {
+  async listPublicProducts(orgId: string, opts: { limit?: number; offset?: number; category?: string; categoryMlIds?: string[]; q?: string; sort?: 'newest' | 'bestsellers'; onSale?: boolean } = {}, loja?: LojaSecundaria): Promise<Array<Record<string, unknown>>> {
     const limit  = Math.min(opts.limit  ?? 24, 60)
     const offset = Math.max(opts.offset ?? 0, 0)
     let q = supabaseAdmin
@@ -343,10 +429,10 @@ export class StoreConfigService {
         // Reviews (denormalizado — AD1)
         'review_count', 'review_avg',
         'created_at', 'updated_at',
+        ...(loja ? [NA_LOJA] : []),
       ].join(','))
       .eq('organization_id', orgId)
-      .eq('storefront_visible', true)
-      .gt('stock', 0)
+    q = naVitrine(q, loja)
     if (opts.category) q = q.eq('category', opts.category)
     // Filtro por categoria do ML (uma folha ou várias — clique numa categoria/grupo da vitrine)
     if (opts.categoryMlIds && opts.categoryMlIds.length > 0) q = q.in('category_ml_id', opts.categoryMlIds)
@@ -379,18 +465,19 @@ export class StoreConfigService {
     // Calcula campos derivados de promoção (effective_price, on_sale, discount_pct)
     // pra vitrine renderizar sem repetir lógica.
     const now = Date.now()
-    return rows.map(r => paraPublico(enrichWithPromotionFields(r, now)))
+    return rows.map(r => paraPublico(enrichWithPromotionFields(precoDaLoja(r), now)))
   }
 
   /** Conta produtos visíveis na vitrine (storefront_visible=true E stock>0).
    *  Usado pelo hub da loja pra mostrar quantos produtos estão no ar. */
-  async countPublicProducts(orgId: string): Promise<{ visible: number }> {
-    const { count, error } = await supabaseAdmin
+  async countPublicProducts(orgId: string, storeId?: string): Promise<{ visible: number }> {
+    const cfg = storeId ? await this.get(orgId, storeId) : null
+    if (storeId && !cfg) throw new NotFoundException('Loja não encontrada.')
+    const loja = lojaSecundaria(cfg)
+    const { count, error } = await naVitrine(supabaseAdmin
       .from('products')
-      .select('id', { count: 'exact', head: true })
-      .eq('organization_id', orgId)
-      .eq('storefront_visible', true)
-      .gt('stock', 0)
+      .select(loja ? `id, ${NA_LOJA}` : 'id', { count: 'exact', head: true })
+      .eq('organization_id', orgId), loja)
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     return { visible: count ?? 0 }
   }
@@ -399,18 +486,16 @@ export class StoreConfigService {
    *  visível em estoque (vazia = oculta), resolvendo nome + caminho no espelho
    *  `ml_categories`. SÓ LEITURA — não toca em products nem em category_ml_id.
    *  Retorna grupos (top-level do ML) com suas folhas (onde o produto está) + contagem. */
-  async listPublicCategories(orgId: string): Promise<{
+  async listPublicCategories(orgId: string, loja?: LojaSecundaria): Promise<{
     groups: Array<{ id: string; name: string; count: number; children: Array<{ id: string; name: string; count: number }> }>
   }> {
     // 1. category_ml_id (+ free text de fallback) dos produtos visíveis em estoque
-    const { data: prods } = await supabaseAdmin
+    const { data: prods } = await naVitrine(supabaseAdmin
       .from('products')
-      .select('category_ml_id, category')
-      .eq('organization_id', orgId)
-      .eq('storefront_visible', true)
-      .gt('stock', 0)
+      .select(loja ? `category_ml_id, category, ${NA_LOJA}` : 'category_ml_id, category')
+      .eq('organization_id', orgId), loja)
       .limit(10000)
-    const rows = (prods ?? []) as Array<{ category_ml_id: string | null; category: string | null }>
+    const rows = (prods ?? []) as unknown as Array<{ category_ml_id: string | null; category: string | null }>
 
     const counts = new Map<string, { count: number; fallback: string | null }>()
     for (const r of rows) {
@@ -460,16 +545,16 @@ export class StoreConfigService {
   }
 
   /** Detalhe de produto público. */
-  async getPublicProduct(orgId: string, productId: string): Promise<Record<string, unknown> | null> {
-    const { data } = await supabaseAdmin
+  async getPublicProduct(orgId: string, productId: string, loja?: LojaSecundaria): Promise<Record<string, unknown> | null> {
+    const q = supabaseAdmin
       .from('products')
-      .select('*')
+      .select(loja ? `*, ${NA_LOJA}` : '*')
       .eq('organization_id', orgId)
       .eq('id', productId)
-      .eq('storefront_visible', true)
-      .maybeSingle()
+    // na principal, produto sem estoque ainda abre pelo link direto
+    const { data } = await (loja ? naVitrine(q, loja) : q.eq('storefront_visible', true)).maybeSingle()
     if (!data) return null
-    return paraPublico(enrichWithPromotionFields(data as Record<string, unknown>, Date.now()))
+    return paraPublico(enrichWithPromotionFields(precoDaLoja(data as unknown as Record<string, unknown>), Date.now()))
   }
 
   /** Aplica/remove promoção em um produto. Aceita partial — null limpa o
@@ -717,6 +802,39 @@ export class StoreConfigService {
     const products = (data ?? []).map(r => enrichWithPromotionFields(r as Record<string, unknown>, now))
     return { products, total: count ?? 0 }
   }
+}
+
+// ── Loja secundária ─────────────────────────────────────────────────────────
+
+export interface LojaSecundaria { id: string; show_out_of_stock: boolean }
+
+/** undefined = principal (vitrine por products.storefront_visible). */
+export function lojaSecundaria(cfg: StoreConfig | null): LojaSecundaria | undefined {
+  return cfg && cfg.is_primary === false ? { id: cfg.id, show_out_of_stock: cfg.show_out_of_stock === true } : undefined
+}
+
+/** Junção com a vitrine da loja: `!inner` deixa só os produtos dela. */
+const NA_LOJA = 'store_products!inner(price)'
+
+function naVitrine<Q>(q: Q, loja?: LojaSecundaria): Q {
+  type F = { eq(c: string, v: unknown): F; gt(c: string, v: unknown): F }
+  let f = q as unknown as F
+  if (!loja) return f.eq('storefront_visible', true).gt('stock', 0) as unknown as Q
+  f = f.eq('store_products.store_id', loja.id).eq('store_products.visible', true)
+  if (!loja.show_out_of_stock) f = f.gt('stock', 0)
+  return f as unknown as Q
+}
+
+/** Preço próprio da loja vale no lugar do preço (e da promoção) do produto. */
+function precoDaLoja(row: Record<string, unknown>): Record<string, unknown> {
+  const { store_products: v, ...produto } = row
+  const price = (v as Array<{ price: number | null }> | undefined)?.[0]?.price
+  return price == null ? produto : { ...produto, price: Number(price), sale_price: null, sale_start_at: null, sale_end_at: null, sale_badge_text: null }
+}
+
+function slugify(texto: string): string {
+  return texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)
 }
 
 // ── Vitrine pública: o que nunca sai sem login ──────────────────────────────

@@ -46,7 +46,7 @@ export class StoreBlogService {
     const { data } = await this.db
       .from('store_config')
       .select('store_name')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle();
     const row = data as { store_name?: string } | null;
     return { store_name: row?.store_name, voice: undefined };
@@ -300,7 +300,7 @@ export class StoreBlogService {
 
   /** Slug público da loja (store_config). */
   private async slugForOrg(orgId: string): Promise<string | null> {
-    const { data } = await this.db.from('store_config').select('store_slug').eq('organization_id', orgId).maybeSingle();
+    const { data } = await this.db.from('store_config').select('store_slug').eq('organization_id', orgId).eq('is_primary', true).maybeSingle();
     return (data as { store_slug?: string } | null)?.store_slug ?? null;
   }
 
@@ -363,6 +363,7 @@ export class StoreBlogService {
       .from('store_config')
       .select('organization_id')
       .eq('store_slug', slug)
+      .eq('is_primary', true) // blog é da loja principal
       .maybeSingle();
     return (data as { organization_id?: string } | null)?.organization_id ?? null;
   }

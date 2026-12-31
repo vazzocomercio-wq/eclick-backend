@@ -16,7 +16,7 @@ export function vendaConsumidorDesligada(cfg: { consumer_sales?: unknown } | nul
  *  funcionando se o código subir antes da migration 20260793. */
 export async function orgSemVendaConsumidor(orgId: string): Promise<boolean> {
   const { data, error } = await supabaseAdmin
-    .from('store_config').select('*').eq('organization_id', orgId).maybeSingle()
+    .from('store_config').select('*').eq('organization_id', orgId).eq('is_primary', true).maybeSingle()
   if (error) throw new Error(`Erro ao ler a loja: ${error.message}`)
   return vendaConsumidorDesligada(data)
 }

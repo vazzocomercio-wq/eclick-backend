@@ -194,7 +194,7 @@ export class AffiliatesPublicController {
   async check(@Param('slug') slug: string, @Param('code') code: string) {
     const { data: store } = await supabaseAdmin
       .from('store_config').select('organization_id, affiliate_settings')
-      .eq('store_slug', slug).eq('status', 'active').maybeSingle()
+      .eq('store_slug', slug).eq('status', 'active').eq('is_primary', true).maybeSingle()
     if (!store) return { valid: false }
     const settings = (store as { affiliate_settings?: Record<string, unknown> | null }).affiliate_settings
     if (!settings || (settings as { enabled?: boolean }).enabled !== true) return { valid: false }
@@ -288,7 +288,7 @@ export class AffiliatesPublicController {
   private async resolveOrg(slug: string): Promise<string | null> {
     const { data } = await supabaseAdmin
       .from('store_config').select('organization_id')
-      .eq('store_slug', slug).eq('status', 'active').maybeSingle()
+      .eq('store_slug', slug).eq('status', 'active').eq('is_primary', true).maybeSingle()
     return (data?.organization_id as string) ?? null
   }
 }

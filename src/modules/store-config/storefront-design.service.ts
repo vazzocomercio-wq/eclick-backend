@@ -537,7 +537,7 @@ export class StorefrontDesignService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('store_name, store_description, design')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     if (!data) {
       throw new BadRequestException('Configure sua loja primeiro em Config da Loja.')
@@ -607,7 +607,7 @@ export class StorefrontDesignService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('store_name')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     if (!data) {
       throw new BadRequestException('Configure sua loja primeiro em Config da Loja.')
@@ -619,7 +619,7 @@ export class StorefrontDesignService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ design })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro ao salvar o design: ${error.message}`)
   }
 }

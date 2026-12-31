@@ -91,6 +91,7 @@ export class CouponsController {
       .select('organization_id')
       .eq('store_slug', slug)
       .eq('status', 'active')
+      .eq('is_primary', true)
       .maybeSingle()
     if (!store) throw new BadRequestException('Loja não encontrada.')
     return this.svc.apply((store as { organization_id: string }).organization_id, code, subtotalCents)

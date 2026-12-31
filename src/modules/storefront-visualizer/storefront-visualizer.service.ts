@@ -152,6 +152,7 @@ export class StorefrontVisualizerService {
       .from('store_config')
       .select('organization_id, store_slug, store_name, visualizer_settings')
       .eq('store_slug', slug)
+      .eq('is_primary', true)
       .eq('status', 'active')
       .maybeSingle()
     if (!data) throw new NotFoundException('Loja não encontrada.')
@@ -844,7 +845,7 @@ export class StorefrontVisualizerService {
     const { data } = await supabaseAdmin
       .from('store_config')
       .select('store_slug, visualizer_settings')
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
       .maybeSingle()
     if (!data) throw new NotFoundException('Loja não configurada.')
     const row = data as { store_slug: string; visualizer_settings: VisualizerSettings | null }
@@ -900,7 +901,7 @@ export class StorefrontVisualizerService {
     const { error } = await supabaseAdmin
       .from('store_config')
       .update({ visualizer_settings: next })
-      .eq('organization_id', orgId)
+      .eq('organization_id', orgId).eq('is_primary', true)
     if (error) throw new BadRequestException(`Erro ao salvar: ${error.message}`)
     return next
   }

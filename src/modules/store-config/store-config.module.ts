@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common'
-import { StoreConfigController, StorePublicController } from './store-config.controller'
+import { StoreConfigController, StorePublicController, StoresController } from './store-config.controller'
 import { StoreConfigService } from './store-config.service'
 import { StorefrontDesignController } from './storefront-design.controller'
 import { StorefrontDesignService } from './storefront-design.service'
@@ -12,7 +12,7 @@ import { CredentialsModule } from '../credentials/credentials.module'
 /** Onda 4 / A6 — Store Config (white-label) + Loja Propria Designer com IA + Store Builder v3. */
 @Module({
   imports:     [AiModule, CanvaOauthModule, CredentialsModule],
-  controllers: [StoreConfigController, StorePublicController, StorefrontDesignController, StorefrontDesignV3Controller],
+  controllers: [StoreConfigController, StoresController, StorePublicController, StorefrontDesignController, StorefrontDesignV3Controller],
   providers:   [StoreConfigService, StorefrontDesignService, StorefrontDesignV3Service],
   exports:     [StoreConfigService],
 })
