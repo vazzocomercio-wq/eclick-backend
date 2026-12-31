@@ -250,6 +250,7 @@ export type SectionType =
   | 'cartLayout' | 'checkoutLayout' | 'whatsappCatalog'
   | 'leadForm'
   | 'roomVisualizer'
+  | 'videoHero' | 'colorShowcase' | 'mediaCards' | 'videoRail'
 
 export interface SectionBase<T extends SectionType, S> {
   id:           string
@@ -474,7 +475,49 @@ export type WhatsappCatalogSection = SectionBase<'whatsappCatalog', {
   label:    string
 }>
 
+/** Topo com até 3 vídeos em pé contando uma sequência. */
+export type VideoHeroSection = SectionBase<'videoHero', {
+  title:      string
+  subtitle?:  string
+  ctaLabel?:  string
+  ctaHref?:   string   // "/pedidos" = página de pedidos (ou o formulário, se fechada)
+  cta2Label?: string
+  cta2Href?:  string
+  panels:     Array<{ videoUrl?: string; posterUrl?: string; caption?: string; focus?: string }>
+}>
+
+/** Escolha de cor a partir dos atributos dos produtos (cor, cor_hex, material, acabamento). */
+export type ColorShowcaseSection = SectionBase<'colorShowcase', {
+  title:     string
+  subtitle?: string
+  ctaLabel?: string
+  ctaHref?:  string
+  facts?:    Array<{ label: string; value: string }>
+  note?:     string
+}>
+
+/** Banners com foto/vídeo, cartões em linha ou passos numerados. */
+export type MediaCardsSection = SectionBase<'mediaCards', {
+  title?:    string
+  subtitle?: string
+  layout:    'mosaico' | 'linha' | 'passos'
+  items:     Array<{ title: string; text?: string; imageUrl?: string; videoUrl?: string; href?: string; focus?: string }>
+}>
+
+export interface VideoRailItem { url: string; title: string; posterUrl?: string }
+
+/** Carrossel de Reels/Shorts, com um vídeo largo opcional em destaque. */
+export type VideoRailSection = SectionBase<'videoRail', {
+  title?:        string
+  subtitle?:     string
+  profileLabel?: string
+  profileUrl?:   string
+  featured?:     VideoRailItem & { text?: string }
+  items:         VideoRailItem[]
+}>
+
 export type Section =
+  | VideoHeroSection | ColorShowcaseSection | MediaCardsSection | VideoRailSection
   | SiteHeaderSection | SiteFooterSection | AnnouncementBarSection | BreadcrumbSection
   | HeroSection | SliderSection | ImageBannerSection | ImageHotspotSection | ImageWithTextSection | MarqueeSection
   | ProductGridSection | ProductCarouselSection | FeaturedProductSection | CollectionGridSection | ProductDetailLayoutSection
@@ -546,5 +589,6 @@ export const SECTION_TYPES_V3:      readonly SectionType[] = [
   'cartLayout','checkoutLayout','whatsappCatalog',
   'leadForm',
   'roomVisualizer',
+  'videoHero','colorShowcase','mediaCards','videoRail',
 ]
 export const PAGE_KEYS_V3:          readonly (keyof PageMap)[] = ['home','product','collection','cart','checkout']
