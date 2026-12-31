@@ -56,4 +56,14 @@ describe('produto público', () => {
       attributes: { material: 'PLA', proforma: 'X', referencia_interna: 'Y' },
     })).toEqual({ id: '1', price: 10, attributes: { material: 'PLA' } })
   })
+
+  it('tira do texto livre a frase com proforma e mantém o resto', () => {
+    expect(paraPublico({
+      description: 'Filamento PETG, cor Preto. Diametro 1,75 mm, rolo de 1000 g liquidos com carretel. Importado - proforma ABC123. Embalagem neutra (sem caixa e etiqueta).',
+      bullets: ['Rolo de 1 kg', 'Proforma ABC123'],
+    })).toEqual({
+      description: 'Filamento PETG, cor Preto. Diametro 1,75 mm, rolo de 1000 g liquidos com carretel.',
+      bullets: ['Rolo de 1 kg'],
+    })
+  })
 })

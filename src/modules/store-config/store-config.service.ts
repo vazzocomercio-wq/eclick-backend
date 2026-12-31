@@ -847,9 +847,18 @@ const CAMPO_INTERNO = /^(cost_price|my_price|tax_.*|supplier_.*|preferred_suppli
 /** Chaves de `attributes` que são controle nosso, não ficha do produto. */
 const ATRIBUTO_INTERNO = /^(proforma|fornecedor|fabricante|supplier|custo|cost|referencia_interna)/i
 
+/** Frase com número de proforma ou fornecedor dentro de texto livre do cadastro. */
+const FRASE_INTERNA = /[^.!?\n]*\b(?:proforma|fornecedor|embalagem neutra)\b[^.!?\n]*[.!?]?[ \t]*/gi
+const semFraseInterna = (v: unknown): unknown =>
+  typeof v === 'string' ? v.replace(FRASE_INTERNA, ' ').trim()
+    : Array.isArray(v) ? v.map(semFraseInterna).filter(x => x !== '') : v
+
 /** Remove dados internos de um produto antes de responder um endpoint público. */
 export function paraPublico(row: Record<string, unknown>): Record<string, unknown> {
   const limpo = Object.fromEntries(Object.entries(row).filter(([k]) => !CAMPO_INTERNO.test(k)))
+  for (const k of ['description', 'ai_short_description', 'ai_long_description', 'bullets', 'ai_keywords']) {
+    if (k in limpo) limpo[k] = semFraseInterna(limpo[k])
+  }
   const attrs = limpo.attributes
   if (attrs && typeof attrs === 'object' && !Array.isArray(attrs)) {
     limpo.attributes = Object.fromEntries(Object.entries(attrs).filter(([k]) => !ATRIBUTO_INTERNO.test(k)))
