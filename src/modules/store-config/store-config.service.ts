@@ -861,7 +861,9 @@ export function paraPublico(row: Record<string, unknown>): Record<string, unknow
   }
   const attrs = limpo.attributes
   if (attrs && typeof attrs === 'object' && !Array.isArray(attrs)) {
-    limpo.attributes = Object.fromEntries(Object.entries(attrs).filter(([k]) => !ATRIBUTO_INTERNO.test(k)))
+    limpo.attributes = Object.fromEntries(Object.entries(attrs).filter(([k, v]) =>
+      // "embalagem: neutra" é aviso de estoque nosso; outras embalagens seguem na ficha
+      !ATRIBUTO_INTERNO.test(k) && !(k === 'embalagem' && v === 'neutra')))
   }
   return limpo
 }
