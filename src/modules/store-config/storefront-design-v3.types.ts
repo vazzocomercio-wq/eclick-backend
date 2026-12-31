@@ -251,6 +251,7 @@ export type SectionType =
   | 'leadForm'
   | 'roomVisualizer'
   | 'videoHero' | 'colorShowcase' | 'mediaCards' | 'videoRail'
+  | 'heroSlides' | 'materialRail' | 'usageTabs' | 'ctaBand'
 
 export interface SectionBase<T extends SectionType, S> {
   id:           string
@@ -269,7 +270,10 @@ export interface SectionBase<T extends SectionType, S> {
 }
 
 export type SiteHeaderSection = SectionBase<'siteHeader', {
-  variant:    'centered' | 'split' | 'minimal'
+  /** 'loja' = faixa no alto + busca grande + menu de linhas embaixo */
+  variant:    'centered' | 'split' | 'minimal' | 'loja'
+  /** 'dark' mantém o cabeçalho escuro numa loja clara */
+  tone?:      'dark'
   sticky:     boolean
   showSearch: boolean
   showCart:   boolean
@@ -283,6 +287,7 @@ export type SiteHeaderSection = SectionBase<'siteHeader', {
 
 export type SiteFooterSection = SectionBase<'siteFooter', {
   variant:           'minimal' | 'columns'
+  tone?:             'dark'
   columns?:          Array<{ title: string; links: Array<{ label: string; href: string }> }>
   showNewsletter:    boolean
   showSocialIcons:   boolean
@@ -500,8 +505,10 @@ export type ColorShowcaseSection = SectionBase<'colorShowcase', {
 export type MediaCardsSection = SectionBase<'mediaCards', {
   title?:    string
   subtitle?: string
-  layout:    'mosaico' | 'linha' | 'passos'
-  items:     Array<{ title: string; text?: string; imageUrl?: string; videoUrl?: string; href?: string; focus?: string }>
+  /** grade = 1 grande + 3; topo = texto em cima; campos = usos; apoio = coloridos com ícone; dados = ícone + fato; cartoes = passos em cartão */
+  layout:    'mosaico' | 'linha' | 'passos' | 'grade' | 'topo' | 'campos' | 'apoio' | 'dados' | 'cartoes'
+  note?:     string
+  items:     Array<{ title: string; text?: string; imageUrl?: string; videoUrl?: string; href?: string; focus?: string; ctaLabel?: string; icon?: string }>
 }>
 
 export interface VideoRailItem { url: string; title: string; posterUrl?: string }
@@ -516,8 +523,30 @@ export type VideoRailSection = SectionBase<'videoRail', {
   items:         VideoRailItem[]
 }>
 
+export interface HeroSlide {
+  title: string; text?: string
+  ctaLabel?: string; ctaHref?: string; cta2Label?: string; cta2Href?: string
+  videoUrl?: string; posterUrl?: string; focus?: string
+}
+
+/** Banner grande do topo, em slides com vídeo ou foto. */
+export type HeroSlidesSection = SectionBase<'heroSlides', { slides: HeroSlide[]; seconds?: number }>
+
+/** Linhas de filamento em círculos, montadas a partir dos produtos. */
+export type MaterialRailSection = SectionBase<'materialRail', { title?: string; linkLabel?: string; linkHref?: string }>
+
+/** "O que você vai imprimir?": abas por uso, cada uma indicando uma linha do catálogo. */
+export type UsageTabsSection = SectionBase<'usageTabs', {
+  title: string
+  tabs:  Array<{ label: string; line: string; heading: string; text?: string; ctaLabel?: string; ctaHref?: string }>
+}>
+
+/** Faixa colorida com uma chamada e um botão. */
+export type CtaBandSection = SectionBase<'ctaBand', { title: string; text?: string; ctaLabel: string; ctaHref: string }>
+
 export type Section =
   | VideoHeroSection | ColorShowcaseSection | MediaCardsSection | VideoRailSection
+  | HeroSlidesSection | MaterialRailSection | UsageTabsSection | CtaBandSection
   | SiteHeaderSection | SiteFooterSection | AnnouncementBarSection | BreadcrumbSection
   | HeroSection | SliderSection | ImageBannerSection | ImageHotspotSection | ImageWithTextSection | MarqueeSection
   | ProductGridSection | ProductCarouselSection | FeaturedProductSection | CollectionGridSection | ProductDetailLayoutSection
@@ -590,5 +619,6 @@ export const SECTION_TYPES_V3:      readonly SectionType[] = [
   'leadForm',
   'roomVisualizer',
   'videoHero','colorShowcase','mediaCards','videoRail',
+  'heroSlides','materialRail','usageTabs','ctaBand',
 ]
 export const PAGE_KEYS_V3:          readonly (keyof PageMap)[] = ['home','product','collection','cart','checkout']
