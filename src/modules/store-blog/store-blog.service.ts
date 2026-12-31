@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { supabaseAdmin } from '../../common/supabase';
+import { orgSemVendaConsumidor } from '../store-config/venda-consumidor';
 import { LlmService } from '../ai/llm.service';
 import { StoreBlogStudioService } from './store-blog-studio.service';
 import {
@@ -412,7 +413,9 @@ export class StoreBlogService {
       ids.size ? this.listProducts(orgId, [...ids]) : Promise.resolve([]),
       this.studio.getDisplayFont(orgId),
     ]);
-    return { post, products, blogFont };
+    // Loja só de farms/revendedores não mostra preço em página pública (0 = oculto).
+    const semPrecoPublico = products.length > 0 && (await orgSemVendaConsumidor(orgId));
+    return { post, products: semPrecoPublico ? products.map((p) => ({ ...p, price: 0 })) : products, blogFont };
   }
 
   /** Worker: publica todos os agendados vencidos (cross-org, service_role). Retorna quantos. */

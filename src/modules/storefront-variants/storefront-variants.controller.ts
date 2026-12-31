@@ -7,6 +7,7 @@ import { SupabaseAuthGuard } from '../../common/guards/supabase-auth.guard'
 import { ReqUser } from '../../common/decorators/user.decorator'
 import { Public } from '../../common/decorators/public.decorator'
 import { supabaseAdmin } from '../../common/supabase'
+import { orgSemVendaConsumidor } from '../store-config/venda-consumidor'
 import { RequirePermission, RequirePermissionGuard } from '../rbac'
 
 interface ReqUserPayload { id: string; orgId: string | null }
@@ -61,7 +62,9 @@ export class StorefrontVariantsPublicController {
   async publicList(@Param('slug') slug: string, @Param('productId') productId: string) {
     const orgId = await resolveOrgBySlug(slug)
     if (!orgId) throw new BadRequestException('Loja não encontrada')
-    return this.svc.publicListForBase(orgId, productId)
+    const variantes = await this.svc.publicListForBase(orgId, productId)
+    if (!(await orgSemVendaConsumidor(orgId))) return variantes
+    return variantes.map(v => ({ ...v, price: 0 })) // 0 = a loja não mostra preço
   }
 }
 

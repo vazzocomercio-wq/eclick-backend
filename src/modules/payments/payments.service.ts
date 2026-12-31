@@ -1,6 +1,7 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common'
 import axios from 'axios'
 import { supabaseAdmin } from '../../common/supabase'
+import { vendaConsumidorDesligada } from '../store-config/venda-consumidor'
 import { MercadoPagoService } from './mercado-pago.service'
 import { StripeService } from './stripe.service'
 import { CashbackService } from '../cashback/cashback.service'
@@ -168,10 +169,10 @@ export class PaymentsService {
   }
 
   /** Resolve org_id + custom_domain a partir do slug publico. */
-  private async resolveStore(slug: string): Promise<{ orgId: string; storeName: string; customDomain: string | null }> {
+  private async resolveStore(slug: string): Promise<{ orgId: string; storeName: string; customDomain: string | null; consumidorDesligado: boolean }> {
     const { data, error } = await supabaseAdmin
       .from('store_config')
-      .select('organization_id, store_name, custom_domain')
+      .select('*')
       .eq('store_slug', slug)
       .eq('status', 'active')
       .maybeSingle()
@@ -181,6 +182,7 @@ export class PaymentsService {
       orgId:        data.organization_id as string,
       storeName:    (data.store_name as string) ?? slug,
       customDomain: (data.custom_domain as string | null) ?? null,
+      consumidorDesligado: vendaConsumidorDesligada(data),
     }
   }
 
@@ -445,6 +447,9 @@ export class PaymentsService {
                                    throw new BadRequestException('Gateway inválido.')
 
     const store = await this.resolveStore(input.slug)
+    if (store.consumidorDesligado) {
+      throw new BadRequestException('Esta loja atende farms e revendedores. Fale com o atendimento para comprar.')
+    }
     const items = await this.revalidateItems(store.orgId, input.items)
     if (items.length === 0) throw new BadRequestException('Nenhum dos itens está disponível.')
 

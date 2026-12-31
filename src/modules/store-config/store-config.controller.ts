@@ -7,6 +7,7 @@ import { SupabaseAuthGuard } from '../../common/guards/supabase-auth.guard'
 import { Public } from '../../common/decorators/public.decorator'
 import { ReqUser } from '../../common/decorators/user.decorator'
 import { RequirePermission, RequirePermissionGuard } from '../rbac'
+import { semPreco, vendaConsumidorDesligada } from './venda-consumidor'
 
 interface ReqUserPayload { id: string; orgId: string | null }
 
@@ -219,7 +220,7 @@ export class StorePublicController {
       sort,
       onSale: onSaleRaw === 'true' || onSaleRaw === '1',
     })
-    return { config, products }
+    return { config, products: vendaConsumidorDesligada(config) ? products.map(semPreco) : products }
   }
 
   /** Cat-2 — categorias da vitrine (só as que têm produto; vazia = oculta).
@@ -238,6 +239,6 @@ export class StorePublicController {
     const config = await this.svc.getPublicBySlugOrDomain({ slug })
     if (!config) return { config: null, product: null }
     const product = await this.svc.getPublicProduct(config.organization_id, productId)
-    return { config, product }
+    return { config, product: product && vendaConsumidorDesligada(config) ? semPreco(product) : product }
   }
 }
