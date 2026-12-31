@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common'
 import { supabaseAdmin } from '../../common/supabase'
+import { sanitizarConsumerSales, type ConsumerSales } from './venda-consumidor'
 import * as dns from 'node:dns/promises'
 import axios from 'axios'
 
@@ -66,6 +67,8 @@ export interface StoreConfig {
   shipping_enabled:         boolean
   payments_enabled:         boolean
   payment_display_settings: PaymentDisplaySettings | null
+  /** Venda ao consumidor final. NULL = ligada. */
+  consumer_sales?:          ConsumerSales | null
   whatsapp_widget_enabled:  boolean
   whatsapp_number:          string | null
   ai_seller_widget_enabled: boolean
@@ -156,7 +159,7 @@ export class StoreConfigService {
       'google_analytics_id', 'meta_pixel_id', 'gtm_id',
       'currency', 'language',
       'shipping_enabled', 'payments_enabled',
-      'payment_display_settings',
+      'payment_display_settings', 'consumer_sales',
       'whatsapp_widget_enabled', 'whatsapp_number',
       'ai_seller_widget_enabled', 'social_links', 'pages',
       'status',
@@ -164,6 +167,8 @@ export class StoreConfigService {
     const safe: Record<string, unknown> = {}
     for (const k of allowed) if (k in patch) safe[k] = patch[k]
     if (Object.keys(safe).length === 0) throw new BadRequestException('nada pra atualizar')
+
+    if ('consumer_sales' in safe) safe.consumer_sales = sanitizarConsumerSales(safe.consumer_sales)
 
     // Sanitiza custom_domain: remove protocolo, trailing slash, www. opcional,
     // espacos e converte pra lowercase. Aceita "https://www.dominio.com.br/"
@@ -322,7 +327,8 @@ export class StoreConfigService {
       .from('products')
       .select([
         'id', 'name', 'sku', 'model',
-        'price', 'cost_price', 'my_price',
+        // cost_price/my_price NÃO entram: este endpoint é público (sem login)
+        'price',
         // Promoções por produto (migration 20260604)
         'sale_price', 'sale_start_at', 'sale_end_at', 'sale_badge_text',
         'photo_urls', 'images',
@@ -373,7 +379,7 @@ export class StoreConfigService {
     // Calcula campos derivados de promoção (effective_price, on_sale, discount_pct)
     // pra vitrine renderizar sem repetir lógica.
     const now = Date.now()
-    return rows.map(r => enrichWithPromotionFields(r, now))
+    return rows.map(r => paraPublico(enrichWithPromotionFields(r, now)))
   }
 
   /** Conta produtos visíveis na vitrine (storefront_visible=true E stock>0).
@@ -463,7 +469,7 @@ export class StoreConfigService {
       .eq('storefront_visible', true)
       .maybeSingle()
     if (!data) return null
-    return enrichWithPromotionFields(data as Record<string, unknown>, Date.now())
+    return paraPublico(enrichWithPromotionFields(data as Record<string, unknown>, Date.now()))
   }
 
   /** Aplica/remove promoção em um produto. Aceita partial — null limpa o
@@ -711,6 +717,23 @@ export class StoreConfigService {
     const products = (data ?? []).map(r => enrichWithPromotionFields(r as Record<string, unknown>, now))
     return { products, total: count ?? 0 }
   }
+}
+
+// ── Vitrine pública: o que nunca sai sem login ──────────────────────────────
+
+/** Custo, fornecedor, impostos, reposição e análise interna do produto. */
+const CAMPO_INTERNO = /^(cost_price|my_price|tax_.*|supplier_.*|preferred_supplier_id|last_purchase_.*|min_stock|ideal_stock|reorder_point|safety_days|default_lead_time_days|abc_.*|fiscal|catalog_status|ai_analysis|ai_enrichment_.*|ai_score_breakdown)$/
+/** Chaves de `attributes` que são controle nosso, não ficha do produto. */
+const ATRIBUTO_INTERNO = /^(proforma|fornecedor|fabricante|supplier|custo|cost|referencia_interna)/i
+
+/** Remove dados internos de um produto antes de responder um endpoint público. */
+export function paraPublico(row: Record<string, unknown>): Record<string, unknown> {
+  const limpo = Object.fromEntries(Object.entries(row).filter(([k]) => !CAMPO_INTERNO.test(k)))
+  const attrs = limpo.attributes
+  if (attrs && typeof attrs === 'object' && !Array.isArray(attrs)) {
+    limpo.attributes = Object.fromEntries(Object.entries(attrs).filter(([k]) => !ATRIBUTO_INTERNO.test(k)))
+  }
+  return limpo
 }
 
 // ── Helpers de promoção ─────────────────────────────────────────────────────

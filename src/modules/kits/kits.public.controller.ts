@@ -2,6 +2,7 @@ import { Controller, Get, Param, Query, BadRequestException } from '@nestjs/comm
 import { KitsService, type KitType } from './kits.service'
 import { Public } from '../../common/decorators/public.decorator'
 import { supabaseAdmin } from '../../common/supabase'
+import { orgSemVendaConsumidor } from '../store-config/venda-consumidor'
 
 /**
  * Endpoints públicos de kits pra vitrine — "Monte o ambiente".
@@ -26,6 +27,7 @@ export class KitsPublicController {
   ) {
     const orgId = await resolveOrgBySlug(slug)
     if (!orgId) throw new BadRequestException('Loja não encontrada')
+    if (await orgSemVendaConsumidor(orgId)) return []
     const kitTypes = types
       ? (types.split(',').map(s => s.trim()).filter(Boolean) as KitType[])
       : undefined
@@ -43,6 +45,7 @@ export class KitsPublicController {
   ) {
     const orgId = await resolveOrgBySlug(slug)
     if (!orgId) throw new BadRequestException('Loja não encontrada')
+    if (await orgSemVendaConsumidor(orgId)) return []
     return this.svc.listPublicForProduct(orgId, productId)
   }
 }
