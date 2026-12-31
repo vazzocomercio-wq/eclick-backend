@@ -69,6 +69,7 @@ import { LoyaltyModule } from './modules/loyalty/loyalty.module'
 import { StorefrontCustomersModule } from './modules/storefront-customers/storefront-customers.module'
 import { ProductReviewsModule } from './modules/product-reviews/product-reviews.module'
 import { CartRecoveryModule } from './modules/cart-recovery/cart-recovery.module'
+import { B2bModule } from './modules/b2b/b2b.module'
 import { StorefrontLeadsModule } from './modules/storefront-leads/storefront-leads.module'
 import { StorefrontVisualizerModule } from './modules/storefront-visualizer/storefront-visualizer.module'
 import { StorefrontAnalyticsModule } from './modules/storefront-analytics/storefront-analytics.module'
@@ -179,6 +180,7 @@ import { RbacModule } from './modules/rbac/rbac.module'
     ProductReviewsModule,
     CartRecoveryModule,
     StorefrontLeadsModule,
+    B2bModule,
     StorefrontVisualizerModule,
     StorefrontAnalyticsModule,
     StorefrontNotificationsModule,

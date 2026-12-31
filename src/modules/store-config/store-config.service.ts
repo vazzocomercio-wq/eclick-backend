@@ -369,7 +369,7 @@ export class StoreConfigService {
    *  link wa.me/c/) quando a org tem channel whatsapp_business conectado
    *  em social_commerce_channels — usado pelo widget da Loja Propria. */
   async getPublicBySlugOrDomain(input: { slug?: string; domain?: string }): Promise<
-    (StoreConfig & { whatsapp_catalog?: { enabled: boolean; phone: string | null; link: string | null } }) | null
+    (StoreConfig & { whatsapp_catalog?: { enabled: boolean; phone: string | null; link: string | null }; b2b_portal?: boolean }) | null
   > {
     let q = supabaseAdmin.from('store_config').select('*').eq('status', 'active')
     if (input.slug)   q = q.eq('store_slug',   input.slug)
@@ -378,7 +378,10 @@ export class StoreConfigService {
     if (error) throw new BadRequestException(`Erro: ${error.message}`)
     if (!data) return null
     const cfg = data as StoreConfig
-    if (!cfg.is_primary) return cfg // o catálogo do WhatsApp é o da loja principal
+    if (!cfg.is_primary) { // o catálogo do WhatsApp é o da loja principal
+      const { data: b2b } = await supabaseAdmin.from('b2b_settings').select('enabled').eq('store_id', cfg.id).maybeSingle()
+      return { ...cfg, b2b_portal: b2b?.enabled === true }
+    }
 
     // Lookup WhatsApp Catalog (1 query — ignora erro pra nao quebrar a vitrine)
     const { data: wa } = await supabaseAdmin
