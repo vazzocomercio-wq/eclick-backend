@@ -16,6 +16,7 @@ import { FulfillmentDanfeService } from './fulfillment-danfe.service'
 import { FulfillmentLocationsService } from './fulfillment-locations.service'
 import { FulfillmentCartsService } from './fulfillment-carts.service'
 import { FulfillmentQzService } from './fulfillment-qz.service'
+import { OrderStatusService } from './order-status.service'
 import { AiModule } from '../ai/ai.module'
 import { MercadolivreModule } from '../mercadolivre/mercadolivre.module'
 import { StockModule } from '../stock/stock.module'
@@ -27,7 +28,7 @@ import { MarketplaceModule } from '../marketplace/marketplace.module'
   // Composition + Marketplace: F2b-3 (emissão de NF-e explode kits e re-ingere o pedido Shopee ao vivo)
   imports:     [AiModule, MercadolivreModule, StockModule, CredentialsModule, CompositionModule, MarketplaceModule],
   controllers: [FulfillmentController, FulfillmentPrintAgentController],
-  providers:   [FulfillmentService, FulfillmentAiService, FulfillmentLabelsService, FulfillmentReconcileService, FulfillmentReturnsService, FulfillmentWaveService, FulfillmentAccountsService, FulfillmentInvoicesService, FulfillmentPackagingService, FulfillmentFiscalService, FulfillmentSefazService, FulfillmentDanfeService, FulfillmentLocationsService, FulfillmentCartsService, FulfillmentQzService],
-  exports:     [FulfillmentService],
+  providers:   [FulfillmentService, FulfillmentAiService, FulfillmentLabelsService, FulfillmentReconcileService, FulfillmentReturnsService, FulfillmentWaveService, FulfillmentAccountsService, FulfillmentInvoicesService, FulfillmentPackagingService, FulfillmentFiscalService, FulfillmentSefazService, FulfillmentDanfeService, FulfillmentLocationsService, FulfillmentCartsService, FulfillmentQzService, OrderStatusService],
+  exports:     [FulfillmentService, OrderStatusService],
 })
 export class FulfillmentModule {}
